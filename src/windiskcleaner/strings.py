@@ -579,7 +579,7 @@ S.update({
     "upd.none": ("No release has been published yet.", "Nessuna versione è stata ancora pubblicata."),
     "upd.failed": ("Update check failed: {err}", "Ricerca aggiornamenti non riuscita: {err}"),
     "upd.notes": ("What's new", "Novità"),
-    "upd.install": ("Download and install", "Scarica e installa"),
+    "upd.install": ("Install and restart", "Installa e riavvia"),
     "upd.open_page": ("Open download page", "Apri pagina di download"),
     "upd.downloading": ("Downloading the update…", "Download dell'aggiornamento…"),
     "upd.confirm": (

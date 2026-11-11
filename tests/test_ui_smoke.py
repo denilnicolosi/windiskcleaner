@@ -153,6 +153,23 @@ def test_settings_dialog_saves(app):
     window.close()
 
 
+def test_settings_offers_install_when_newer(app):
+    from windiskcleaner import updates
+
+    window = MainWindow()
+    dialog = SettingsDialog(window)
+    window.release = updates.Release("999.0", "", "", "", "")
+    window.install_button.setText("go")
+    dialog.show_update("new")
+    assert not dialog.install.isHidden() and dialog.install.text() == "go"
+    window.release = updates.Release("0.0.1", "", "", "", "")
+    dialog.install.hide()
+    dialog.show_update("old")
+    assert dialog.install.isHidden()
+    dialog.reject()
+    window.close()
+
+
 def test_terminal_runs_a_command_and_shows_output(app):
     import sys
 

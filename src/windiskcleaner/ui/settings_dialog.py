@@ -118,9 +118,12 @@ class SettingsDialog(QDialog):
         self.update_status.setWordWrap(True)
         check = QPushButton(tr("about.check"))
         check.clicked.connect(self.check_now)
+        self.install = QPushButton()
+        self.install.clicked.connect(self.install_now)
+        self.install.hide()
         data = QPushButton(tr("about.open_data"))
         data.clicked.connect(self.open_data)
-        for widget in (logo, title, credits_, check, self.update_status, data):
+        for widget in (logo, title, credits_, check, self.update_status, self.install, data):
             about_layout.addWidget(widget, 0, Qt.AlignmentFlag.AlignLeft)
         about_layout.addStretch(1)
 
@@ -139,7 +142,19 @@ class SettingsDialog(QDialog):
 
     def check_now(self) -> None:
         self.update_status.setText(tr("upd.checking"))
-        self.win.check_updates(report_to=self.update_status.setText)
+        self.install.hide()
+        self.win.check_updates(report_to=self.show_update)
+
+    def show_update(self, text: str) -> None:
+        self.update_status.setText(text)
+        release = self.win.release
+        if release and updates.is_newer(release.version):
+            self.install.setText(self.win.install_button.text())  # install, or open the page
+            self.install.show()
+
+    def install_now(self) -> None:
+        self.reject()  # out of the way: progress shows in the main window's banner
+        self.win.install_update()
 
     def _add_exclusion(self, path: str) -> None:
         path = os.path.normpath(path) if path else ""
