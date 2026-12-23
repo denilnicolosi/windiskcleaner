@@ -122,8 +122,9 @@ offers `actions.relaunch_elevated` instead.
 `updates.latest` reads the latest GitHub release; `download` accepts only URLs under this
 repository's release downloads and checks the SHA-256 published beside the exe; `swap`
 renames the running exe to `*.old` (Windows allows renaming, not deleting, a running
-exe), puts the new one in place and starts it. `cleanup` removes the `.old` at the next
-start. From a source checkout the button just opens the release page.
+exe), puts the new one in place and starts it. A name like the release's
+(`WinDiskCleaner-1.2.3.exe`) gets the new version; any other name stays. `cleanup` removes
+the `.old` at the next start. From a source checkout the button just opens the release page.
 
 ## Terminal output
 

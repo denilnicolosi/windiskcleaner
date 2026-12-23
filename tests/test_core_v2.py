@@ -193,11 +193,41 @@ def test_download_checks_origin_and_hash(tmp_path):
 def test_swap_replaces_the_exe_and_cleanup_removes_the_old_one(tmp_path, make):
     current = make("app/WinDiskCleaner.exe", content=b"old")
     new = make("app/WinDiskCleaner.new.exe", content=b"new")
-    updates.swap(new, current, start=False)
+    assert updates.swap(new, "9.0.0", current, start=False) == current  # a name without version
     assert open(current, "rb").read() == b"new"
     assert open(current + ".old", "rb").read() == b"old"
     updates.cleanup(current)
     assert os.listdir(os.path.dirname(current)) == ["WinDiskCleaner.exe"]
+
+
+@pytest.mark.parametrize("before, after", [
+    ("WinDiskCleaner-0.1.1.exe", "WinDiskCleaner-9.0.0.exe"),
+    ("windiskcleaner-0.1.1 (1).exe", "windiskcleaner-9.0.0 (1).exe"),
+    ("my cleaner 0.1.1.exe", "my cleaner 0.1.1.exe"),  # a name the user chose
+])
+def test_swap_updates_the_version_in_the_name(make, before, after):
+    current = make("app/" + before, content=b"old")
+    make("app/" + before + ".old", content=b"older")  # an earlier cleanup found it in use
+    target = updates.swap(make("app/new.exe", content=b"new"), "9.0.0", current, start=False)
+    assert os.path.basename(target) == after and open(target, "rb").read() == b"new"
+    updates.cleanup(target)
+    assert os.listdir(os.path.dirname(target)) == [after]
+
+
+def test_swap_never_overwrites_another_exe(make):
+    current = make("app/WinDiskCleaner-0.1.1.exe", content=b"old")
+    other = make("app/WinDiskCleaner-9.0.0.exe", content=b"downloaded by hand")
+    new = make("app/new.exe", content=b"new")
+    assert updates.swap(new, "9.0.0", current, start=False) == current
+    assert open(current, "rb").read() == b"new"
+    assert open(other, "rb").read() == b"downloaded by hand"
+
+
+def test_a_failed_swap_puts_the_working_exe_back(tmp_path, make):
+    current = make("app/WinDiskCleaner-0.1.1.exe", content=b"old")
+    with pytest.raises(OSError):
+        updates.swap(str(tmp_path / "missing.exe"), "9.0.0", current, start=False)
+    assert os.listdir(os.path.dirname(current)) == ["WinDiskCleaner-0.1.1.exe"]
 
 
 # ---- commands -----------------------------------------------------------------------

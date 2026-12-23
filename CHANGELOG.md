@@ -5,6 +5,13 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follo
 
 ## [Unreleased]
 
+### Fixed
+
+- After an update, an exe named `WinDiskCleaner-<version>.exe` takes the new version in its
+  name instead of keeping the old one. An exe you renamed keeps your name. The update is
+  done by the version already installed, so this works from the update after this one.
+- Installed and failed updates are written to the log.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

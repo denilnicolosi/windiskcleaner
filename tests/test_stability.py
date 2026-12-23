@@ -154,7 +154,7 @@ def test_the_updated_exe_unpacks_its_own_files(make, monkeypatch):
     """Without the variable PyInstaller takes the new exe for a child of the old one."""
     started = []
     monkeypatch.setattr(updates.subprocess, "Popen", lambda argv, **kw: started.append(kw["env"]))
-    updates.swap(make("app/new.exe", 1), make("app/WinDiskCleaner.exe", 1))
+    updates.swap(make("app/new.exe", 1), "9.0.0", make("app/WinDiskCleaner.exe", 1))
     assert started[0]["PYINSTALLER_RESET_ENVIRONMENT"] == "1" and "PATH" in started[0]
 
 

@@ -552,14 +552,16 @@ class MainWindow(QMainWindow):
 
         def downloaded(path):
             try:
-                updates.swap(path)
+                installed = updates.swap(path, release.version)
             except OSError as err:
                 failed(str(err))
                 return
+            logger.info("updated to %s: %s", release.version, installed)
             self.skip_summary = True
             self.close()
 
         def failed(err):
+            logger.warning("update to %s failed: %s", release.version, err)
             self.install_button.setEnabled(True)
             self.banner_text.setText(tr("upd.failed", err=err))
 
