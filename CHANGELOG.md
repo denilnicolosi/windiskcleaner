@@ -5,6 +5,67 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Versions follo
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
+### Added
+
+- Advice for a drive that holds another Windows (an old or external system disk): caches,
+  temporary files, large and old files of every user on it, plus its memory files
+  (`hiberfil.sys`, `pagefile.sys`), update leftovers, programs and Docker / Linux disks,
+  asked about one by one. Commands and tools are not offered there, because they act on the
+  running Windows. Programs and games this PC still uses from that drive are left out.
+- Guide to remove another Windows for good: when it was last started, the space it takes and
+  the folders to copy first. The button opens Disk Management; WinDiskCleaner never formats.
+- Advice for data drives (“Your files”): virtual machines, installers, archives and documents
+  untouched for two years, archives already extracted, probable copies on the same drive.
+- Virtual machines are proposed whole, never one disk file at a time, and stay out of the
+  other rules and of the duplicate finder.
+- Compress tab: virtual machines idle for six months, several folders in one go, progress.
+- Duplicates: right-click to tick every copy inside a folder; one copy of each file always
+  stays. The table shows 5,000 groups instead of 200.
+- Rules for the Visual Studio download cache, the NuGet cache, old Claude Code versions,
+  leftovers of Squirrel and VMware updates, and browser metrics files.
+- `--root` also works for the window, which scans that folder at once.
+- Settings → About: when a manual check finds a new version, a button there installs it and
+  restarts.
+
+### Changed
+
+- What does not fit in the Recycle Bin stays where it is until a second, separate
+  confirmation, and is then deleted permanently. Windows used to refuse it, or to drop older
+  items of the bin to make room.
+- NVIDIA Broadcast models: only versions older than the newest are proposed.
+- The Recycle Bin advice is about the drive that was scanned and empties only that one.
+- The compression estimate reads points spread over the whole file, not just its beginning.
+- “Restart as administrator” scans the same folder again. The guided check offers it when
+  the items need it.
+- The programs to close before a clean-up are looked up directly in Windows instead of
+  through `tasklist`.
+
+### Fixed
+
+- Read-only files no longer leave deletions and moves half done.
+- A full disk no longer stops a clean-up half way when its log cannot be written.
+- A damaged `settings.json` no longer prevents the start, and `--report csv` works in
+  consoles that are not UTF-8.
+- The new exe starts with its own files after a self-update.
+- The guided check, deleting from the file tables and emptying the Recycle Bin no longer
+  freeze the window.
+- A drive connected after the start appears in the list; an export that cannot be written
+  says so.
+- Folders inside another one of the same rule are no longer counted twice.
+
+### Security
+
+- The `Windows` folder and the user profiles of another Windows are now on the never-touch
+  list, and its junctions (which point at `C:\Users\...`) are never followed. Compression
+  and the duplicate finder respect them too.
+- `C:\Users`, `C:\ProgramData`, `AppData` and its main folders, `C:\Recovery`, the memory
+  files, the boot files and the `$Recycle.Bin` and `System Volume Information` folders of
+  every drive can no longer be deleted themselves.
+- `dotnet` commands no longer trigger the first-run set-up of the .NET SDK (a developer
+  certificate, a change to `PATH`).
+
 ## [0.1.1] - 2026-11-11
 
 ### Added
