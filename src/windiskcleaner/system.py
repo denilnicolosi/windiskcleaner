@@ -60,24 +60,7 @@ def volumes() -> list[Volume]:
     return found
 
 
-def running(image: str) -> bool:
-    """Whether a process with this executable name ("chrome.exe") is running."""
-    if sys.platform != "win32" or not image:
-        return False
-    try:
-        out = subprocess.run(
-            ["tasklist", "/FI", f"IMAGENAME eq {image}", "/NH"],
-            capture_output=True, text=True, timeout=10, creationflags=NO_WINDOW,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return image.lower() in out.lower()
-
-
-def running_images() -> set[str]:
-    """Lower-case executable names of every running process, in one tasklist call."""
-    if sys.platform != "win32":
-        return set()
+def _running_images_tasklist() -> set[str]:
     try:
         out = subprocess.run(
             ["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace",
@@ -87,6 +70,56 @@ def running_images() -> set[str]:
         return set()
     return {line.split('","')[0].strip('"').lower()
             for line in out.splitlines() if line.startswith('"')}
+
+
+def running_images() -> set[str]:
+    """Lower-case executable names of every running process."""
+    if sys.platform != "win32":
+        return set()
+    import ctypes
+    import ctypes.wintypes
+
+    snapshot_flag = 0x00000002  # TH32CS_SNAPPROCESS
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.wintypes.DWORD),
+            ("cntUsage", ctypes.wintypes.DWORD),
+            ("th32ProcessID", ctypes.wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.wintypes.DWORD),
+            ("cntThreads", ctypes.wintypes.DWORD),
+            ("th32ParentProcessID", ctypes.wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.wintypes.DWORD),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    h_snapshot = kernel32.CreateToolhelp32Snapshot(snapshot_flag, 0)
+    # INVALID_HANDLE_VALUE (-1)
+    if h_snapshot in (-1, 0, 0xFFFFFFFF, 0xFFFFFFFFFFFFFFFF):
+        return _running_images_tasklist()
+
+    pe = PROCESSENTRY32W()
+    pe.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+    names: set[str] = set()
+    try:
+        if kernel32.Process32FirstW(h_snapshot, ctypes.byref(pe)):
+            while True:
+                names.add(pe.szExeFile.lower())
+                if not kernel32.Process32NextW(h_snapshot, ctypes.byref(pe)):
+                    break
+    finally:
+        kernel32.CloseHandle(h_snapshot)
+    return names or _running_images_tasklist()
+
+
+def running(image: str) -> bool:
+    """Whether a process with this executable name ("chrome.exe") is running."""
+    if sys.platform != "win32" or not image:
+        return False
+    return image.lower() in running_images()
 
 
 def installed_programs() -> list[Program]:
