@@ -21,9 +21,10 @@ def small_thresholds(monkeypatch):
 
 
 def test_catalogue_is_well_formed():
-    ids = [r.id for r in rules.RULES]
+    catalogue = [*rules.RULES, *rules.OFFLINE_RULES, rules.recycle_bin("D:\\")]
+    ids = [r.id for r in catalogue]
     assert len(ids) == len(set(ids))
-    for rule in rules.RULES:
+    for rule in catalogue:
         assert f"cat.{rule.category}" in S, rule.id
         for text in (rule.title, rule.why):
             assert text if isinstance(text, str) else all(text), rule.id
@@ -33,6 +34,10 @@ def test_catalogue_is_well_formed():
             assert rule.commands or rule.tool, rule.id
         if rule.permanent:
             assert rule.category == "temp", rule.id
+        if rule.whole:
+            assert rule.action is Action.REVIEW, rule.id  # each one is a question
+        if rule.keep_newest:
+            assert rule.whole, rule.id
 
 
 def test_deletable_rules_never_point_at_protected_places():
@@ -106,13 +111,16 @@ TEAMS = "Local/Packages/MSTeams_8wekyb3d8bbwe/LocalCache/Microsoft/MSTeams"
 
 @pytest.mark.parametrize("rule_id, files", [
     ("app_update_leftovers", ["Local/foo-updater/installer.exe",
-                              "Local/foo-updater/pending/u.exe"]),
+                              "Local/foo-updater/pending/u.exe",
+                              "Local/SquirrelTemp/tempb/app.nupkg",
+                              "Local/VMware/vmware-download-1B04/tools.exe"]),
     ("squirrel_packages", ["Local/Bar/packages/Bar-1.0-full.nupkg"]),
     ("shader_caches", ["LocalLow/NVIDIA/DXCache/a.bin", "Roaming/NVIDIA/ComputeCache/b.bin"]),
     ("google_earth_cache", ["LocalLow/Google/GoogleEarth/Cache/tiles.dat"]),
     ("teams_cache", [f"{TEAMS}/EBWebView/WV2Profile_tfw/Cache/a", f"{TEAMS}/Logs/x.log"]),
     ("chrome_cache", ["Local/Google/Chrome/User Data/Default/Service Worker/CacheStorage/a",
-                      "Local/Google/Chrome/User Data/component_crx_cache/b"]),
+                      "Local/Google/Chrome/User Data/component_crx_cache/b",
+                      "Local/Google/Chrome/User Data/BrowserMetrics/c.pma"]),
     ("opera_cache", ["Local/Opera Software/Opera Stable/Cache/a",
                      "Roaming/Opera Software/Opera Stable/Code Cache/b"]),
     ("crash_dumps", ["Roaming/Code/Crashpad/reports/a.dmp"]),
@@ -121,6 +129,7 @@ TEAMS = "Local/Packages/MSTeams_8wekyb3d8bbwe/LocalCache/Microsoft/MSTeams"
     ("clipchamp", ["Local/Packages/Clipchamp.Clipchamp_yxz26nhyzhsrt/LocalState/EBWebView/a"]),
     ("pub_cache", ["Local/Pub/Cache/hosted/a"]),
     ("pnpm_store", ["Local/pnpm/store/v3/a"]),
+    ("nuget_cache", ["Local/NuGet/v3-cache/a", "../.nuget/packages/b"]),
     ("python_versions", ["Local/Programs/Python/Python39/python.exe"]),
     ("azure_func_tools", ["Local/AzureFunctionsTools/Releases/4.0.0/func.exe"]),
     ("telegram_cache", ["Roaming/Telegram Desktop/tdata/user_data/cache/0/a",
@@ -139,6 +148,36 @@ def test_appdata_rules(rule_id, files, tmp_path, make, monkeypatch):
     result = scan(str(tmp_path), watch_paths=rules.watch_paths())
     rec = {r.id: r for r in advisor.build(result)}[rule_id]
     assert rec.size == 100 * len(files)
+
+
+def test_old_versions_are_proposed_never_the_newest(tmp_path, make, monkeypatch):
+    monkeypatch.setattr(advisor, "WHOLE_MIN", 100)
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "PD"))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path / "users" / "me"))
+    models = "PD/NVIDIA/NGX/models"
+    for version in ("1793", "2310", "2311"):
+        make(f"{models}/nvbcast/versions/{version}/m.bin", 500)
+    make(f"{models}/nvbcast_afx_v0_7/versions/1793/m.bin", 500)  # the only one of this model
+    for version in ("65644", "131347"):
+        make(f"{models}/dlss/versions/{version}/m.bin", 500)  # each game asks for its own
+    for version in ("2.1.99", "2.1.204", "2.1.303", "2.1.400.tmp"):  # 99 comes before 204
+        make(f"users/me/.local/share/claude/versions/{version}", 500)
+    result = scan(str(tmp_path), watch_paths=rules.watch_paths())
+    recs = {r.id: r for r in advisor.build(result)}
+    broadcast, claude = recs["nvidia_ngx"], recs["claude_code_versions"]
+    assert [os.path.basename(p) for p in broadcast.paths] == ["1793", "2310"]
+    assert broadcast.size == 1000 and "nvbcast_afx" not in "".join(broadcast.paths)
+    assert sorted(os.path.basename(p) for p in claude.paths) == ["2.1.204", "2.1.99"]
+    assert [i.path for i in advisor.review_items(broadcast, result)] == sorted(
+        broadcast.paths, reverse=True)  # whole folders, not what is in them
+
+
+def test_visual_studio_packages_are_only_explained(tmp_path, make, monkeypatch):
+    monkeypatch.setenv("PROGRAMDATA", str(tmp_path / "PD"))
+    make("PD/Microsoft/VisualStudio/Packages/a.vsix", 500)
+    rec = {r.id: r for r in advisor.build(scan(str(tmp_path)))}["vs_packages"]
+    assert (rec.size, rec.action) == (500, Action.GUIDE)
+    assert rec.tool.endswith("vs_installer.exe") and not rec.commands
 
 
 @pytest.mark.skipif(os.name != "nt", reason="junctions")

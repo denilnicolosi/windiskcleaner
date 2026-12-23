@@ -59,6 +59,8 @@ def load() -> dict:
             stored = json.load(f)
     except (OSError, ValueError):
         return values
+    if not isinstance(stored, dict):
+        return values
     # Unknown keys and wrong types are ignored: a damaged file must not stop the program.
     for name, default in DEFAULTS.items():
         if type(stored.get(name)) is type(default):

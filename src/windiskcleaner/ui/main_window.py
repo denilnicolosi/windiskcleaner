@@ -55,7 +55,7 @@ from windiskcleaner.ui.tabs import (
     RecPanel,
     SystemTab,
 )
-from windiskcleaner.ui.widgets import MAX_ROWS, Worker, confirm
+from windiskcleaner.ui.widgets import MAX_ROWS, Worker, confirm, few
 
 _WINDOWS: list[QMainWindow] = []  # keeps windows alive across a language change
 
@@ -65,6 +65,18 @@ def apply_theme(theme: str) -> None:
         theme, Qt.ColorScheme.Unknown
     )
     QGuiApplication.styleHints().setColorScheme(scheme)
+
+
+class DriveBox(QComboBox):
+    """The list of drives, read again whenever it opens: one may have been plugged in."""
+
+    def __init__(self, refresh):
+        super().__init__()
+        self.refresh = refresh
+
+    def showPopup(self) -> None:
+        self.refresh()
+        super().showPopup()
 
 
 class MainWindow(QMainWindow):
@@ -84,10 +96,8 @@ class MainWindow(QMainWindow):
         self.workers: list[Worker] = []
         self.side_workers: list[Worker] = []  # update check/download: do not block scanning
 
-        self.drive = QComboBox()
-        self.volumes = system.volumes()
-        for v in self.volumes:
-            self.drive.addItem(f"{v.root}  ({fmt_size(v.free)} / {fmt_size(v.total)})", v.root)
+        self.drive = DriveBox(self.load_drives)
+        self.load_drives()
         self.scan_button = QPushButton(tr("ui.scan"))
         self.scan_button.clicked.connect(lambda: self.start_scan(self.drive.currentData()))
         self.folder_button = QPushButton(tr("ui.folder"))
@@ -174,11 +184,19 @@ class MainWindow(QMainWindow):
         self.statusBar().addWidget(self.activity, 1)
         self.statusBar().addPermanentWidget(self.progress_bar)
 
+    def load_drives(self) -> None:
+        chosen = self.drive.currentData()
+        self.volumes = system.volumes()
+        self.drive.clear()
+        for v in self.volumes:
+            self.drive.addItem(f"{v.root}  ({fmt_size(v.free)} / {fmt_size(v.total)})", v.root)
+        self.drive.setCurrentIndex(max(0, self.drive.findData(chosen)))
+
     # ---- background work -------------------------------------------------------------
     def run(self, fn, on_done, on_progress=None) -> bool:
         """Start a job; False if another one is running (one at a time: they share the
-        journal and the scan tree)."""
-        if any(w.isRunning() for w in self.workers):
+        journal and the scan tree). `on_done` may start the next one."""
+        if any(w.isRunning() and not (w.over and w.wait(1000)) for w in self.workers):
             self.status.setText(tr("ui.busy"))
             return False
         worker = Worker(fn)
@@ -257,7 +275,7 @@ class MainWindow(QMainWindow):
 
         def job(progress, cancelled):
             result = scan(
-                root, watch_paths=rules.watch_paths(), watch_names=advisor.REGENERABLE,
+                root, watch_paths=rules.watch_paths(root), watch_names=advisor.REGENERABLE,
                 cancelled=cancelled, workers=workers,
                 progress=lambda files, path, size: progress((files, size), path),
             )
@@ -281,7 +299,7 @@ class MainWindow(QMainWindow):
                     result.root.path, result.root.size, result.root.files, result.seconds,
                     result.denied, len(recs))
         root = result.root
-        self.volumes = system.volumes()
+        self.load_drives()
         volume = next((v for v in self.volumes if v.root.lower() == root.path.lower()), None)
         self.overview.load(root, volume)
         self.advice.load(recs)
@@ -324,6 +342,36 @@ class MainWindow(QMainWindow):
         return best.root if best else ""
 
     # ---- results ---------------------------------------------------------------------
+    def remove(self, job, on_done, on_progress=None, batch: str = "") -> bool:
+        """`run` for a job that removes files (it returns an actions.Report). What does not fit
+        in the Recycle Bin is still in its place: it goes only after a second, separate yes."""
+
+        def first(outcome):
+            big, outcome.too_big = outcome.too_big, []
+            if not big:
+                on_done(outcome)
+                return
+            paths = [path for path, _size in big]
+
+            def for_good(progress, cancelled):
+                outcome.merge(actions.delete(
+                    paths, [os.path.dirname(p) for p in paths], permanent=True,
+                    source="no room in the bin", batch=batch, cancelled=cancelled,
+                    progress=lambda i, n, path: progress((i, n), path),
+                ))
+                return outcome
+
+            listed = [f"{fmt_size(size)}  {path}" for path, size in big]
+            text = tr("bin.too_big", n=len(big), size=fmt_size(sum(size for _path, size in big)),
+                      items=few(listed))
+            if confirm(self, tr("bin.too_big_title"), text, "\n".join(listed)) \
+                    and self.run(for_good, on_done, self.item_progress):
+                return
+            outcome.skipped += [(path, tr("bin.left")) for path in paths]
+            on_done(outcome)
+
+        return self.run(job, first, on_progress)
+
     def show_report(self, outcome: actions.Report, batch: str = "") -> None:
         self.session.merge(outcome)
         self.journal_tab.reload()
@@ -362,11 +410,20 @@ class MainWindow(QMainWindow):
             done, self.item_progress,
         )
 
-    def empty_bin(self) -> None:
+    def empty_bin(self, *, closing: bool = False) -> None:
         size = actions.recycle_bin_size()
-        if confirm(self, tr("bin.empty"), tr("bin.empty_confirm", size=fmt_size(size))):
-            actions.empty_recycle_bin()
+        if not confirm(self, tr("bin.empty"), tr("bin.empty_confirm", size=fmt_size(size))):
+            return
+
+        def done(emptied):
             self.journal_tab.reload()
+            if not emptied:
+                QMessageBox.warning(self, tr("bin.empty"), tr("bin.not_emptied"))
+
+        if closing:  # the window is going away: nothing would be there to wait for a job
+            done(actions.empty_recycle_bin())
+        else:
+            self.run(lambda _p, _c: actions.empty_recycle_bin(), done)
 
     def export(self, kind: str) -> None:
         if not self.result:
@@ -381,8 +438,11 @@ class MainWindow(QMainWindow):
             text = report.to_csv(self.result)
         else:
             text = json.dumps(data, indent=2) if kind == "json" else report.to_html(data)
-        with open(path, "w", encoding="utf-8", newline="") as f:
-            f.write(text)
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(text)
+        except OSError as err:
+            QMessageBox.warning(self, "WinDiskCleaner", tr("ui.failed", err=err))
 
     # ---- settings --------------------------------------------------------------------
     def open_settings(self) -> None:
@@ -432,8 +492,16 @@ class MainWindow(QMainWindow):
         self.close()
 
     def relaunch_admin(self) -> None:
-        if actions.relaunch_elevated():
+        if actions.relaunch_elevated(self.result.root.path if self.result else ""):
             self.close()
+
+    def offer_admin(self, paths: list[str]) -> bool:
+        """True if the user restarts as administrator, which removing `paths` needs."""
+        if self.admin or not any(actions.needs_admin(path) for path in paths) \
+                or not confirm(self, tr("ui.run_admin"), tr("rev.need_admin")):
+            return False
+        self.relaunch_admin()
+        return True
 
     # ---- updates ---------------------------------------------------------------------
     def check_updates(self, report_to=None) -> None:
@@ -535,12 +603,13 @@ class MainWindow(QMainWindow):
         box.addButton(tr("ui.close"), role.AcceptRole)
         box.exec()
         if empty is not None and box.clickedButton() is empty:
-            self.empty_bin()
+            self.empty_bin(closing=True)
         elif open_bin is not None and box.clickedButton() is open_bin:
             actions.launch("shell:RecycleBinFolder")
 
 
-def run() -> int:
+def run(root: str | None = None) -> int:
+    """The window. `root`: scanned as soon as it opens (after a restart as administrator)."""
     app = QApplication(sys.argv)
     app.setWindowIcon(app_icon())
     moved = settings.migrate_old_home()
@@ -553,12 +622,18 @@ def run() -> int:
     if values["language"] != "auto":
         strings.LANG = values["language"]
     apply_theme(values["theme"])
-    journal.trim()
+    try:
+        journal.trim()
+    except OSError as err:  # a full disk is when this program is needed most
+        logger.warning("log of removed items not trimmed: %s", err)
     if updates.can_self_update():
         updates.cleanup()
     window = MainWindow()
     _WINDOWS.append(window)
     window.show()
+    if root:
+        window.drive.setCurrentIndex(max(0, window.drive.findData(root)))
+        window.start_scan(root)
     if values["check_updates"]:
         window.check_updates()
     code = app.exec()

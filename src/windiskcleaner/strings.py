@@ -159,12 +159,19 @@ S: dict[str, tuple[str, str]] = {
         "same as “compact.exe”). Nothing is deleted. Best for programs, SDKs and games: "
         "files that are read a lot and rarely changed. Files a program rewrites go back to "
         "normal size. Undo with Decompress or from the Deleted files tab. Program Files "
-        "needs WinDiskCleaner started as administrator.",
+        "needs WinDiskCleaner started as administrator. Virtual machines idle for six months are "
+        "listed too: decompress one here before starting it again, or Windows does it all at once "
+        "when it opens and the machine seems frozen. Select more folders with Ctrl or Shift. "
+        "The estimate is for XPRESS 8K.",
         "Windows può tenere le cartelle compresse e aprirle come sempre (compressione NTFS, "
         "la stessa di “compact.exe”). Non si elimina niente. Ideale per programmi, SDK e "
         "giochi: file letti spesso e cambiati di rado. I file che un programma riscrive "
         "tornano a dimensione normale. Si annulla con Decomprimi o dalla scheda File "
-        "eliminati. Programmi (Program Files) richiede WinDiskCleaner avviato come amministratore.",
+        "eliminati. Programmi (Program Files) richiede WinDiskCleaner avviato come amministratore. "
+        "Ci sono anche le macchine virtuali ferme da sei mesi: prima di riaccenderne una "
+        "decomprimila da qui, altrimenti Windows lo fa tutto in una volta all'apertura e la "
+        "macchina sembra bloccata. Seleziona più cartelle con Ctrl o Maiusc. La stima vale per "
+        "XPRESS 8K.",
     ),
     "cmp.algo": ("Method", "Metodo"),
     "cmp.algo.XPRESS4K": ("XPRESS 4K (fastest)", "XPRESS 4K (più veloce)"),
@@ -178,15 +185,18 @@ S: dict[str, tuple[str, str]] = {
     "cmp.uncompress": ("Decompress…", "Decomprimi…"),
     "cmp.estimated": ("about {size} ({pct:.0%})", "circa {size} ({pct:.0%})"),
     "cmp.confirm": (
-        "Compress this folder with {algo}?\n\n{path}\n\nNothing is deleted. Close programs "
-        "that use it first. It can take several minutes.",
-        "Comprimere questa cartella con {algo}?\n\n{path}\n\nNon si elimina niente. Chiudi "
-        "prima i programmi che la usano. Può richiedere diversi minuti.",
+        "Compress with {algo}?\n\n{path}\n\nNothing is deleted. Close the programs that use "
+        "these files first. Big folders can take hours: Cancel stops, and what is already "
+        "compressed stays so.",
+        "Comprimere con {algo}?\n\n{path}\n\nNon si elimina niente. Chiudi prima i programmi "
+        "che usano questi file. Le cartelle grandi possono richiedere ore: Annulla ferma il "
+        "lavoro, e ciò che è già compresso resta compresso.",
     ),
     "cmp.un_confirm": (
-        "Decompress this folder? It will take its full size again.\n\n{path}",
-        "Decomprimere questa cartella? Tornerà a occupare tutto il suo spazio.\n\n{path}",
+        "Decompress? It will take its full size again.\n\n{path}",
+        "Decomprimere? Tornerà a occupare tutto il suo spazio.\n\n{path}",
     ),
+    "cmp.progress": ("Folder {i:,} of {n:,} — {path}", "Cartella {i:,} di {n:,} — {path}"),
     "cmp.done": ("Saved {size} on disk.", "Risparmiati {size} su disco."),
     "cmp.undone": ("Decompressed: {size} more on disk.",
                    "Decompressa: {size} in più su disco."),
@@ -218,6 +228,8 @@ S: dict[str, tuple[str, str]] = {
     "cat.projects": ("Idle projects", "Progetti fermi"),
     "cat.system": ("Windows system", "Sistema Windows"),
     "cat.archive": ("Move to another drive", "Da spostare su un altro disco"),
+    "cat.files": ("Your files", "I tuoi file"),
+    "cat.windows": ("The Windows on this drive", "Il Windows su questo disco"),
     "safety.safe": ("Safe", "Sicuro"),
     "safety.caution": ("Check first", "Verifica prima"),
     "safety.system": ("System", "Sistema"),
@@ -352,9 +364,9 @@ S.update({
     "ui.run_admin": ("Restart as administrator", "Riavvia come amministratore"),
     "ui.run_admin_tip": (
         "Needed to read every folder, to run system commands and to delete protected "
-        "leftovers. Windows will ask for confirmation.",
+        "leftovers. Windows will ask for confirmation, then the same drive is scanned again.",
         "Serve per leggere tutte le cartelle, eseguire i comandi di sistema ed eliminare "
-        "residui protetti. Windows chiederà conferma.",
+        "residui protetti. Windows chiederà conferma, poi lo stesso disco viene rianalizzato.",
     ),
     "tab.log": ("Deleted files", "File eliminati"),
     "col.when": ("When", "Quando"),
@@ -377,9 +389,17 @@ S.update({
     # commands and terminal
     "cmd.need_admin": (
         "This command needs administrator rights.\n\nRestart WinDiskCleaner as administrator now? "
-        "You will need to scan again.",
+        "It scans the same drive again by itself.",
         "Questo comando richiede i diritti di amministratore.\n\nRiavviare WinDiskCleaner come "
-        "amministratore adesso? Dovrai ripetere l'analisi.",
+        "amministratore adesso? Rianalizza da solo lo stesso disco.",
+    ),
+    "rev.need_admin": (
+        "Removing these items needs administrator rights.\n\nRestart WinDiskCleaner as "
+        "administrator now? It scans the same drive again by itself. With No you can go on, but "
+        "what needs those rights will be skipped.",
+        "Per rimuovere queste voci servono i diritti di amministratore.\n\nRiavviare "
+        "WinDiskCleaner come amministratore adesso? Rianalizza da solo lo stesso disco. Con No "
+        "puoi continuare, ma ciò che richiede quei diritti verrà saltato.",
     ),
     "cmd.bad_value": (
         "Use only letters, digits and . _ : / - (no spaces).",
@@ -459,9 +479,11 @@ S.update({
     # journal and Recycle Bin
     "log.hint": (
         "Everything WinDiskCleaner removed or moved. Items in the Recycle Bin and moved items can "
-        "be put back where they were; temporary files were deleted for good.",
+        "be put back where they were; temporary files, and what did not fit in the bin, were "
+        "deleted for good.",
         "Tutto ciò che WinDiskCleaner ha rimosso o spostato. Gli elementi nel Cestino e quelli "
-        "spostati si possono rimettere dov'erano; i file temporanei sono eliminati per sempre.",
+        "spostati si possono rimettere dov'erano; i file temporanei, e ciò che non entrava nel "
+        "Cestino, sono eliminati per sempre.",
     ),
     "log.restore": ("Restore selected", "Ripristina selezionato"),
     "log.undo_last": ("Undo last cleanup", "Annulla ultima pulizia"),
@@ -504,6 +526,26 @@ S.update({
         "Eliminare definitivamente tutto il contenuto del Cestino ({size})?\n\n"
         "Non si può annullare, e include i file eliminati fuori da WinDiskCleaner.",
     ),
+    "rec.open_dups": ("Open the Duplicates tab", "Apri la scheda Duplicati"),
+    "dup.pick": ("Tick the {n:,} copies in {folder}", "Seleziona le {n:,} copie in {folder}"),
+    "dup.ticked": ("{n:,} copies ticked, {size}.", "{n:,} copie selezionate, {size}."),
+    "bin.too_big_title": ("No room in the Recycle Bin", "Il Cestino non basta"),
+    "bin.too_big": (
+        "{n} items ({size}) do not fit in the Recycle Bin and are still where they were:\n\n"
+        "{items}\n\nDelete them PERMANENTLY? They cannot be recovered afterwards. With No they "
+        "stay in place.",
+        "{n} elementi ({size}) non entrano nel Cestino e sono ancora al loro posto:\n\n"
+        "{items}\n\nEliminarli DEFINITIVAMENTE? Dopo non si potranno recuperare. Con No restano "
+        "dove sono.",
+    ),
+    "bin.left": ("no room in the Recycle Bin: left in place",
+                 "non entra nel Cestino: lasciato dov'era"),
+    "bin.not_emptied": (
+        "Windows did not empty the whole Recycle Bin: some items are still there. Open it to see "
+        "which ones.",
+        "Windows non ha svuotato del tutto il Cestino: alcuni elementi sono ancora lì. Aprilo per "
+        "vedere quali.",
+    ),
     # closing summary
     "close.total": (
         "In this session WinDiskCleaner removed {n:,} items: {size}.",
@@ -516,8 +558,10 @@ S.update({
         "Cestino per liberarlo definitivamente, oppure ripristina i file da lì in caso di anomalie.",
     ),
     "close.permanent": (
-        "{size} of temporary files were deleted for good: already free.",
-        "{size} di file temporanei sono stati eliminati definitivamente: già liberi.",
+        "{size} were deleted for good (temporary files and what did not fit in the Recycle Bin): "
+        "already free.",
+        "{size} sono stati eliminati definitivamente (file temporanei e ciò che non entrava nel "
+        "Cestino): già liberi.",
     ),
     "close.moved": ("{size} were moved to another drive.", "{size} sono stati spostati su un altro disco."),
     # settings
@@ -590,8 +634,11 @@ S.update({
     ),
     "dup.progress": ("Comparing… {pct}%", "Confronto… {pct}%"),
     "dup.hint": (
-        "Compares files by content, in parallel. Windows and program folders are excluded.",
-        "Confronta i file per contenuto, in parallelo. Cartelle di Windows e dei programmi escluse.",
+        "Compares files by content, in parallel. Windows, program and virtual machine folders are "
+        "excluded. Right-click a copy to tick all those in one folder.",
+        "Confronta i file per contenuto, in parallelo. Cartelle di Windows, dei programmi e delle "
+        "macchine virtuali escluse. Tasto destro su una copia per selezionare tutte quelle in una "
+        "cartella.",
     ),
 })
 S.update({

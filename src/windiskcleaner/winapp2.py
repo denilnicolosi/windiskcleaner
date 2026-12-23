@@ -13,9 +13,10 @@ from __future__ import annotations
 import glob
 import os
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 
-from windiskcleaner import rules, settings
+from windiskcleaner import offline, rules, settings
 
 FILE_NAME = "winapp2.ini"
 WHOLE_FOLDER = {"*", "*.*"}
@@ -68,8 +69,9 @@ def parse(text: str) -> list[Entry]:
     return entries
 
 
-def _variables() -> dict[str, str]:
-    env, profile = os.environ, os.environ.get("USERPROFILE", "")
+def _variables(env: Mapping[str, str] | None = None) -> dict[str, str]:
+    env = os.environ if env is None else env
+    profile = env.get("USERPROFILE", "")
     found = {
         "localappdata": env.get("LOCALAPPDATA", ""),
         "appdata": env.get("APPDATA", ""),
@@ -102,9 +104,10 @@ def expand(folder: str, variables: dict[str, str] | None = None) -> str | None:
     return None if missing or "%" in result else os.path.normpath(result)
 
 
-def folders(entries: list[Entry]) -> list[tuple[str, str]]:
-    """(entry name, existing folder) for every whole-folder key that exists here."""
-    variables = _variables()
+def folders(entries: list[Entry], env: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
+    """(entry name, existing folder) for every whole-folder key that exists here, or in the
+    other Windows `env` describes."""
+    variables = _variables(env)
     found = []
     for entry in entries:
         for folder in entry.folders:
@@ -112,15 +115,16 @@ def folders(entries: list[Entry]) -> list[tuple[str, str]]:
             if pattern is None:
                 continue
             for match in glob.glob(pattern):
-                if os.path.isdir(match) and not rules.through_link(match, pattern):
+                if (os.path.isdir(match) and not rules.through_link(match, pattern)
+                        and (env is None or not offline.through_link(match))):
                     found.append((entry.name, match))
     return found
 
 
-def load() -> list[tuple[str, str]]:
+def load(env: Mapping[str, str] | None = None) -> list[tuple[str, str]]:
     """Folders of the imported winapp2.ini that exist on this machine ([] if none)."""
     try:
         with open(path(), encoding="utf-8", errors="replace") as f:
-            return folders(parse(f.read()))
+            return folders(parse(f.read()), env)
     except OSError:
         return []

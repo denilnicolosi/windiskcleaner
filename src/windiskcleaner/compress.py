@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import stat
 import sys
+import time
 import zlib
 from collections.abc import Iterable
 
@@ -25,9 +26,10 @@ PACKED = {
     ".avi", ".mov", ".webm", ".ogg", ".flac", ".m4a", ".pak", ".bk2", ".bik", ".usm",
 }
 MIN_FILE = 4096  # WOF leaves files this small as they are
-SAMPLE = 64 * 1024  # bytes read from the start of each file for the estimate
-SAMPLE_BUDGET = 64 << 20  # total bytes read for one estimate
+SAMPLES = 512  # points looked at for one estimate
+SAMPLE = 64 * 1024  # bytes read at each one
 CANDIDATE_MIN = 300 << 20
+IDLE_DAYS = 180  # a virtual machine used since then is not proposed: it would be rewritten
 
 # Folders proposed for compression when they exist: installed tools that are read, not
 # written. Program Files is left to the user (right-click any folder → Compress).
@@ -94,50 +96,62 @@ def on_disk(root: str) -> tuple[int, int, int]:
     return logical, used, count
 
 
-def estimate(root: str) -> float:
-    """Expected size after compression as a fraction of today's (0.4 = saves 60 %).
+def _ratio(path: str, size: int, at: int) -> float:
+    """Compressed size of the data around `at`, as a fraction of its size.
 
-    ponytail: zlib on the first 64 KB of each file stands in for XPRESS/LZX; real ratios
-    are close (LZX a little better). Compress one folder and compare to calibrate.
+    ponytail: zlib's fastest level on 4 KB blocks stands in for XPRESS 8K. Measured against
+    the real one on virtual machines, SDKs and programs: within one point. XPRESS 4K saves
+    about 3 points less, 16K 2 more, LZX more still.
     """
-    total = after = budget = 0
-    for path, size in _files(root):
-        total += size
-        if size < MIN_FILE or os.path.splitext(path)[1].lower() in PACKED:
-            after += size
-            continue
-        if budget >= SAMPLE_BUDGET:
-            after += size * 0.6  # typical for programs once the sample budget is spent
-            continue
-        try:
-            with open(path, "rb") as f:
-                chunk = f.read(SAMPLE)
-        except OSError:
-            after += size
-            continue
-        budget += len(chunk)
-        ratio = len(zlib.compress(chunk, 6)) / len(chunk) if chunk else 1.0
-        after += size * min(1.0, ratio)
-    return after / total if total else 1.0
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, min(at, size - SAMPLE)))
+            data = f.read(SAMPLE)
+    except OSError:
+        return 1.0
+    blocks = [data[i : i + 4096] for i in range(0, len(data), 4096)]
+    return sum(min(len(b), len(zlib.compress(b, 1))) for b in blocks) / len(data) if data else 1.0
+
+
+def estimate(root: str) -> float:
+    """Expected size after compression as a fraction of today's (0.4 = saves 60 %), from
+    points spread evenly over all the bytes: the start of a virtual disk is nearly empty."""
+    files = list(_files(root))
+    total = sum(size for _path, size in files)
+    step = max(SAMPLE, total // SAMPLES)
+    at = min(step, total) // 2  # the next point, counted from the start of the current file
+    after = looked = 0.0
+    for path, size in files:
+        points = range(at, size, step)
+        at += len(points) * step - size
+        looked += len(points)
+        packed = size < MIN_FILE or os.path.splitext(path)[1].lower() in PACKED
+        after += len(points) if packed else sum(_ratio(path, size, p) for p in points)
+    return after / looked if looked else 1.0
 
 
 def candidates(result, exclude: Iterable[str] = ()) -> list[tuple[str, int]]:
-    """(folder, size) of catalogue folders inside the scan worth compressing, biggest first."""
+    """(folder, size) of catalogue folders and idle virtual machines inside the scan worth
+    compressing, biggest first."""
     import glob
 
-    from windiskcleaner.advisor import measure
+    from windiskcleaner.advisor import measure, vm_folders
 
     root, keys = key(result.root.path), [key(p) for p in exclude]
-    found = []
+
+    def excluded(k: str) -> bool:
+        return any(k == e or under(k, e) or under(e, k) for e in keys)
+
+    idle = time.time() - IDLE_DAYS * 86400
+    found = [(vm.path, vm.size) for vm in vm_folders(result)
+             if vm.mtime < idle and vm.size >= CANDIDATE_MIN and not excluded(key(vm.path))]
     for pattern in CANDIDATES:
         expanded = os.path.expandvars(pattern)
         if "%" in expanded:
             continue
         for path in glob.glob(expanded):
             k = key(path)
-            if not os.path.isdir(path) or not under(k, root):
-                continue
-            if any(k == e or under(k, e) or under(e, k) for e in keys):
+            if not os.path.isdir(path) or not under(k, root) or excluded(k):
                 continue
             size = measure(path, result)
             if size >= CANDIDATE_MIN:

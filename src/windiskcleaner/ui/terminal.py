@@ -63,6 +63,10 @@ class Terminal(QDialog):
         self.process.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         env = QProcessEnvironment.systemEnvironment()
         env.insert("NO_COLOR", "1")  # honoured by many tools; the rest is filtered by plain()
+        # The first run of a .NET SDK sets itself up, whatever the command: not what was clicked.
+        env.insert("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false")
+        env.insert("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false")
+        env.insert("DOTNET_NOLOGO", "true")
         self.process.setProcessEnvironment(env)
         self.process.readyRead.connect(
             lambda: self.write(decode(bytes(self.process.readAll().data())))

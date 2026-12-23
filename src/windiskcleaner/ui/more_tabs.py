@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QMessageBox,
     QPushButton,
+    QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
     QWidget,
@@ -18,7 +19,7 @@ from PySide6.QtWidgets import (
 
 from windiskcleaner import actions, advisor, compress, history
 from windiskcleaner.strings import fmt_date, fmt_size, fmt_stamp, tr
-from windiskcleaner.ui.widgets import RIGHT, ROLE, SortItem, confirm, make_table, with_filter
+from windiskcleaner.ui.widgets import RIGHT, ROLE, SortItem, confirm, few, make_table, with_filter
 
 
 class CompressTab(QWidget):
@@ -29,6 +30,7 @@ class CompressTab(QWidget):
         hint.setWordWrap(True)
         self.table = make_table([tr("col.path"), tr("col.size"), tr("col.on_disk"),
                                  tr("col.estimate")], stretch=0)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.ExtendedSelection)
         self.table.itemSelectionChanged.connect(self.selection_changed)
         self.algorithm = QComboBox()
         for name in compress.ALGORITHMS:
@@ -99,17 +101,17 @@ class CompressTab(QWidget):
         if folder:
             self.add(folder)
 
-    def selected(self) -> str | None:
-        rows = self.table.selectionModel().selectedRows()
-        return self.table.item(rows[0].row(), 0).data(ROLE) if rows else None
+    def selected(self) -> list[str]:
+        rows = sorted(index.row() for index in self.table.selectionModel().selectedRows())
+        return [self.table.item(row, 0).data(ROLE) for row in rows]
 
     def selection_changed(self) -> None:
         chosen = bool(self.selected())
         for button in (self.estimate, self.compress, self.uncompress):
             button.setEnabled(chosen)
 
-    def _update(self, path: str, logical: int, used: int, ratio: float | None) -> None:
-        item = self._find(path)
+    def _update(self, path: str, sizes: tuple[int, int, int], ratio: float | None = None) -> None:
+        item, (logical, used, _files) = self._find(path), sizes
         if not item:
             return
         self.table.setSortingEnabled(False)
@@ -122,55 +124,73 @@ class CompressTab(QWidget):
                 tr("cmp.estimated", size=fmt_size(saving), pct=1 - ratio)))
         self.table.setSortingEnabled(True)
 
+    def _each(self, paths: list[str], work, on_done) -> None:
+        """work(path, cancelled) on one folder after the other, in one job. Then
+        on_done([(path, what work returned, compress.on_disk after it)], [(path, error)])."""
+
+        def job(progress, cancelled):
+            rows, failed = [], []
+            for i, path in enumerate(paths):
+                if cancelled():
+                    break  # the folders already done stay done
+                progress((i, len(paths)), path)
+                try:
+                    rows.append((path, work(path, cancelled), compress.on_disk(path)))
+                except OSError as err:
+                    failed.append((path, str(err)))
+            return rows, failed
+
+        self.win.run(job, lambda out: on_done(*out), self.progress)
+
+    def progress(self, pair, path) -> None:
+        done, total = pair
+        self.win.set_progress(done, total if total > 1 else 0)  # a single folder: just busy
+        self.win.activity.setText(tr("cmp.progress", i=done + 1, n=total, path=path[-90:]))
+
+    def _tell(self, title: str, text: str, failed: list[tuple[str, str]]) -> None:
+        if failed:
+            text += "\n\n" + few([f"{path} — {why}" for path, why in failed])
+        QMessageBox.information(self, title, text)
+
     def estimate_selected(self) -> None:
-        path = self.selected()
-        if not path:
-            return
+        def done(rows, _failed):
+            for path, ratio, sizes in rows:
+                self._update(path, sizes, ratio)
 
-        def job(_progress, _cancelled):
-            logical, used, _files = compress.on_disk(path)
-            return logical, used, compress.estimate(path)
-
-        self.win.run(job, lambda out: self._update(path, *out))
+        self._each(self.selected(), lambda path, _cancelled: compress.estimate(path), done)
 
     def compress_selected(self) -> None:
-        path, algorithm = self.selected(), self.algorithm.currentData()
-        if not path or not confirm(self, tr("cmp.compress"),
-                                   tr("cmp.confirm", path=path, algo=algorithm)):
+        paths, algorithm = self.selected(), self.algorithm.currentData()
+        text = tr("cmp.confirm", path=few(paths), algo=algorithm)
+        if not paths or not confirm(self, tr("cmp.compress"), text, "\n".join(paths)):
             return
 
-        def job(_progress, cancelled):
-            report = actions.compress(path, algorithm, source="compress", cancelled=cancelled)
-            return report, compress.on_disk(path)
-
-        def done(out):
-            report, (logical, used, _files) = out
-            self._update(path, logical, used, None)
-            self.win.session.merge(report)
+        def done(rows, failed):
+            total = actions.Report(skipped=failed)
+            for path, report, sizes in rows:
+                self._update(path, sizes)
+                total.merge(report)
+            self.win.session.merge(total)
             self.win.journal_tab.reload()
-            text = tr("cmp.done", size=fmt_size(report.compressed))
-            if report.skipped:
-                text += "\n\n" + "\n".join(f"{p} — {why}" for p, why in report.skipped)
-            QMessageBox.information(self, tr("cmp.compress"), text)
+            self._tell(tr("cmp.compress"), tr("cmp.done", size=fmt_size(total.compressed)),
+                       total.skipped)
 
-        self.win.run(job, done)
+        self._each(paths, lambda path, cancelled: actions.compress(
+            path, algorithm, source="compress", cancelled=cancelled), done)
 
     def uncompress_selected(self) -> None:
-        path = self.selected()
-        if not path or not confirm(self, tr("cmp.uncompress"), tr("cmp.un_confirm", path=path)):
+        paths = self.selected()
+        text = tr("cmp.un_confirm", path=few(paths))
+        if not paths or not confirm(self, tr("cmp.uncompress"), text, "\n".join(paths)):
             return
 
-        def job(_progress, cancelled):
-            grown = actions.uncompress(path, cancelled)
-            return grown, compress.on_disk(path)
+        def done(rows, failed):
+            for path, _grown, sizes in rows:
+                self._update(path, sizes)
+            grown = sum(more for _path, more, _sizes in rows)
+            self._tell(tr("cmp.uncompress"), tr("cmp.undone", size=fmt_size(grown)), failed)
 
-        def done(out):
-            grown, (logical, used, _files) = out
-            self._update(path, logical, used, None)
-            QMessageBox.information(self, tr("cmp.uncompress"),
-                                    tr("cmp.undone", size=fmt_size(grown)))
-
-        self.win.run(job, done)
+        self._each(paths, actions.uncompress, done)
 
 
 

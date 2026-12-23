@@ -10,8 +10,11 @@ import glob
 import os
 import re
 import stat
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
+
+from windiskcleaner import offline
 
 Text = str | tuple[str, str]
 
@@ -73,15 +76,20 @@ class Rule:
     tool: str = ""  # executable, shell: folder or ms-settings: URI; "a|b" = first that exists
     permanent: bool = False  # DELETE bypasses the Recycle Bin (temporary files only)
     process: str = ""  # executables to close first ("a.exe|b.exe"): the UI warns if they run
+    whole: bool = False  # REVIEW asks about each path found, not about what is inside it
+    keep_newest: bool = False  # paths end in a version: the newest of each folder is left out
 
-    def resolve(self) -> list[str]:
-        """Existing paths this rule points at on this machine."""
+    def resolve(self, env: Mapping[str, str] | None = None) -> list[str]:
+        """Existing paths this rule points at on this machine. `env`: the variables of
+        another Windows (offline.environments) instead of the running one."""
         found: list[str] = []
         for pattern in self.paths:
-            expanded = os.path.expandvars(pattern)
+            expanded = os.path.expandvars(pattern) if env is None else re.sub(
+                r"%([^%]+)%", lambda m: env.get(m[1].upper(), m[0]), pattern)
             if "%" in expanded:  # variable not defined here
                 continue
-            found.extend(p for p in glob.glob(expanded) if not through_link(p, expanded))
+            found.extend(p for p in glob.glob(expanded) if not through_link(p, expanded)
+                         and (env is None or not offline.through_link(p)))
         return found
 
 
@@ -126,9 +134,10 @@ _BROWSER_WHY = (
 )
 _UPDATE_WHY = (
     "Installers of updates that are already installed, kept by the programs' updaters "
-    "(Electron). A program downloads its next update again when needed.",
+    "(Electron, Squirrel, VMware). A program downloads its next update again when needed.",
     "Installer di aggiornamenti già installati, tenuti dagli updater dei programmi "
-    "(Electron). Il programma riscarica l'aggiornamento successivo quando serve.",
+    "(Electron, Squirrel, VMware). Il programma riscarica l'aggiornamento successivo quando "
+    "serve.",
 )
 _PKG_WHY = (
     "Downloaded packages kept to speed up future installs. Installed environments keep "
@@ -147,7 +156,7 @@ _PROFILE_CACHES = (
 # Directly inside "User Data". Snapshots only serve a rollback to the previous version.
 _SHARED_CACHES = (
     "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "component_crx_cache",
-    "extensions_crx_cache", "Snapshots", r"Crashpad\reports",
+    "extensions_crx_cache", "Snapshots", r"Crashpad\reports", "BrowserMetrics",
 )
 
 
@@ -283,7 +292,8 @@ RULES: tuple[Rule, ...] = (
     Rule(
         "app_update_leftovers", "apps",
         (rf"{L}\*-updater\installer.exe", rf"{L}\*-updater\pending", rf"{L}\*-updater\package.7z",
-         rf"{L}\Docker Desktop Installer\update-*.exe"),
+         rf"{L}\Docker Desktop Installer\update-*.exe", rf"{L}\SquirrelTemp",
+         rf"{L}\VMware\vmware-download-*"),
         Safety.SAFE, Action.DELETE,
         ("Leftover update installers", "Installer di aggiornamento rimasti"),
         _UPDATE_WHY,
@@ -447,6 +457,51 @@ RULES: tuple[Rule, ...] = (
         ),
     ),
     Rule(
+        "nuget_cache", "dev", (rf"{U}\.nuget\packages", rf"{L}\NuGet\v3-cache"),
+        Safety.CAUTION, Action.GUIDE,
+        ("NuGet package cache", "Cache dei pacchetti NuGet"),
+        (
+            "Packages of every .NET project. After the clean-up the next build of each project "
+            "downloads again the ones it needs.",
+            "Pacchetti di tutti i progetti .NET. Dopo la pulizia la prossima compilazione di "
+            "ogni progetto riscarica quelli che servono.",
+        ),
+        commands=(
+            Command(("List the cache folders", "Elenca le cartelle della cache"),
+                    ("dotnet", "nuget", "locals", "all", "--list")),
+            Command(("Clean the package cache", "Pulisci la cache dei pacchetti"),
+                    ("dotnet", "nuget", "locals", "all", "--clear"), changes=True),
+        ),
+    ),
+    Rule(
+        "vs_packages", "dev", (rf"{PD}\Microsoft\VisualStudio\Packages",),
+        Safety.CAUTION, Action.GUIDE,
+        ("Visual Studio download cache", "Cache di download di Visual Studio"),
+        (
+            "Packages Visual Studio keeps to repair or change itself without downloading. Do not "
+            "delete the folder by hand: open the installer, choose Modify, tab “Installation "
+            "locations”, clear “Keep download cache after the installation” and confirm with "
+            "Modify. What is needed later is downloaded again.",
+            "Pacchetti che Visual Studio tiene per ripararsi o modificarsi senza riscaricare. Non "
+            "eliminare la cartella a mano: apri l'installer, scegli Modifica, scheda “Percorsi di "
+            "installazione”, togli la spunta a “Mantenere la cache di download dopo "
+            "l'installazione” e conferma con Modifica. Ciò che servirà verrà riscaricato.",
+        ),
+        tool=r"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vs_installer.exe",
+    ),
+    Rule(
+        "claude_code_versions", "dev", (rf"{U}\.local\share\claude\versions\*",),
+        Safety.CAUTION, Action.REVIEW,
+        ("Old Claude Code versions", "Versioni vecchie di Claude Code"),
+        (
+            "Claude Code installs each update next to the previous ones. The newest is never "
+            "proposed; one still open in a terminal is skipped.",
+            "Claude Code installa ogni aggiornamento accanto ai precedenti. La versione più "
+            "recente non viene mai proposta; una ancora aperta in un terminale viene saltata.",
+        ),
+        whole=True, keep_newest=True,
+    ),
+    Rule(
         "pub_cache", "dev", (rf"{L}\Pub\Cache",), Safety.CAUTION, Action.GUIDE,
         ("Dart / Flutter package cache", "Cache dei pacchetti Dart / Flutter"),
         (
@@ -520,15 +575,19 @@ RULES: tuple[Rule, ...] = (
         ),
     ),
     Rule(
-        "nvidia_ngx", "apps", (rf"{PD}\NVIDIA\NGX\models",), Safety.CAUTION, Action.REVIEW,
-        ("NVIDIA AI models (Broadcast, DLSS)", "Modelli AI NVIDIA (Broadcast, DLSS)"),
+        # Broadcast only: each game asks for its own version of DLSS, old ones included.
+        "nvidia_ngx", "apps", (rf"{PD}\NVIDIA\NGX\models\nvbcast*\versions\*",),
+        Safety.CAUTION, Action.REVIEW,
+        ("Old NVIDIA Broadcast models", "Modelli vecchi di NVIDIA Broadcast"),
         (
-            "Models for NVIDIA Broadcast effects, often several versions. If you do not use "
-            "Broadcast, uninstall it; otherwise old version folders can be removed.",
-            "Modelli per gli effetti di NVIDIA Broadcast, spesso in più versioni. Se non usi "
-            "Broadcast disinstallalo; altrimenti si possono rimuovere le cartelle delle versioni "
-            "vecchie.",
+            "AI models of past versions of NVIDIA Broadcast, which each update leaves behind. The "
+            "newest version is never proposed. If you no longer use Broadcast, uninstall it "
+            "instead.",
+            "Modelli AI delle versioni passate di NVIDIA Broadcast, che ogni aggiornamento lascia "
+            "indietro. La versione più recente non viene mai proposta. Se Broadcast non lo usi "
+            "più, disinstallalo.",
         ),
+        whole=True, keep_newest=True,
     ),
     Rule(
         "nvidia_installers", "apps",
@@ -724,15 +783,6 @@ RULES: tuple[Rule, ...] = (
         tool="cleanmgr.exe",
     ),
     Rule(
-        "recycle_bin", "system", (r"%SystemDrive%\$Recycle.Bin",), Safety.SYSTEM, Action.GUIDE,
-        ("Recycle Bin", "Cestino"),
-        (
-            "Deleted files still take space until the bin is emptied.",
-            "I file eliminati occupano spazio finché il Cestino non viene svuotato.",
-        ),
-        tool="shell:RecycleBinFolder",
-    ),
-    Rule(
         "restore_points", "system", (), Safety.SYSTEM, Action.GUIDE,
         ("System restore points", "Punti di ripristino"),
         (
@@ -756,6 +806,104 @@ RULES: tuple[Rule, ...] = (
 )
 
 
+def recycle_bin(root: str) -> Rule:
+    """The Recycle Bin of the drive `root` ("D:\\"): every drive has its own."""
+    letter = root[0].upper()
+    return Rule(
+        "recycle_bin", "files" if offline.foreign_root(root) else "system",
+        (os.path.join(root, "$Recycle.Bin"),), Safety.SYSTEM, Action.GUIDE,
+        ("Recycle Bin of this drive", "Cestino di questo disco"),
+        (
+            "Deleted files still take space until the bin is emptied. The button below empties "
+            "only the bin of this drive; what it holds can then no longer be restored. Open it "
+            "first to check.",
+            "I file eliminati occupano spazio finché il Cestino non viene svuotato. Il pulsante "
+            "qui sotto svuota solo il Cestino di questo disco; ciò che contiene non si potrà più "
+            "ripristinare. Aprilo prima per controllare.",
+        ),
+        commands=(
+            Command((f"Empty the Recycle Bin of {letter}:", f"Svuota il Cestino di {letter}:"),
+                    ("powershell", "-NoProfile", "-Command",
+                     f"Clear-RecycleBin -DriveLetter {letter} -Force"), changes=True),
+        ),
+        tool="shell:RecycleBinFolder",
+    )
+
+
+# Only for a Windows that is not running (offline.py), where the GUIDE rules above cannot
+# apply: their commands and tools act on the running Windows.
+OFFLINE_RULES: tuple[Rule, ...] = (
+    Rule(
+        "other_windows_memory", "windows",
+        tuple(rf"%SystemDrive%\{name}" for name in offline.MEMORY_FILES),
+        Safety.CAUTION, Action.REVIEW,
+        ("Memory files of the Windows on this drive", "File di memoria del Windows su questo disco"),
+        (
+            "Hibernation and virtual memory of the Windows installed on this drive, which is "
+            "not the one running now. It recreates them if you start it again. If it was "
+            "hibernated rather than shut down, the programs left open in it are lost. Needs "
+            "administrator rights.",
+            "Ibernazione e memoria virtuale del Windows installato su questo disco, che non è "
+            "quello in uso adesso. Li ricrea se lo riavvii. Se era ibernato e non spento, i "
+            "programmi lasciati aperti vanno persi. Servono i diritti di amministratore.",
+        ),
+    ),
+    Rule(
+        "other_windows_updates", "windows",
+        (rf"{W}\SoftwareDistribution\Download", r"%SystemDrive%\Windows.old",
+         r"%SystemDrive%\$WINDOWS.~BT", r"%SystemDrive%\$Windows.~WS", r"%SystemDrive%\ESD"),
+        Safety.CAUTION, Action.REVIEW,
+        ("Update leftovers of the Windows on this drive",
+         "Residui di aggiornamento del Windows su questo disco"),
+        (
+            "Downloaded updates, setup files and the previous version of the Windows installed "
+            "on this drive, which is not the one running now. Without them it can no longer go "
+            "back to its previous version. Windows.old may hold old personal files: look "
+            "inside first. Needs administrator rights.",
+            "Aggiornamenti scaricati, file di installazione e versione precedente del Windows "
+            "installato su questo disco, che non è quello in uso adesso. Senza, non può più "
+            "tornare alla versione precedente. Windows.old può contenere vecchi file personali: "
+            "guarda prima al suo interno. Servono i diritti di amministratore.",
+        ),
+    ),
+    Rule(
+        "other_windows_programs", "windows",
+        (r"%ProgramFiles%\*", r"%ProgramFiles(x86)%\*", rf"{PD}\*"),
+        Safety.CAUTION, Action.REVIEW,
+        ("Programs of the Windows on this drive", "Programmi del Windows su questo disco"),
+        (
+            "Folders of the programs installed in the Windows on this drive, which is not the one "
+            "running now. Delete them only if you no longer start that Windows; otherwise "
+            "uninstall them from there. Those this PC has started or written to are left out. "
+            "Some hold data of yours, such as the databases of MySQL and SQL Server: look inside "
+            "first. Needs administrator rights.",
+            "Cartelle dei programmi installati nel Windows di questo disco, che non è quello in "
+            "uso adesso. Eliminale solo se quel Windows non lo avvii più; altrimenti disinstallale "
+            "da lì. Mancano quelle che questo PC ha avviato o modificato. Alcune contengono dati "
+            "tuoi, come i database di MySQL e SQL Server: guarda prima al loro interno. Servono i "
+            "diritti di amministratore.",
+        ),
+        whole=True,
+    ),
+    Rule(
+        "other_windows_disks", "windows",
+        (rf"{L}\Docker\wsl", rf"{L}\Packages\*\LocalState\ext4.vhdx"),
+        Safety.CAUTION, Action.REVIEW,
+        ("Docker and Linux disks of the Windows on this drive",
+         "Dischi Docker e Linux del Windows su questo disco"),
+        (
+            "Virtual disks of Docker and of the Linux distributions (WSL) of the Windows on this "
+            "drive. They hold images, containers and every file saved in that Linux: removing one "
+            "loses them all.",
+            "Dischi virtuali di Docker e delle distribuzioni Linux (WSL) del Windows su questo "
+            "disco. Contengono immagini, container e tutti i file salvati in quel Linux: "
+            "togliendone uno si perdono tutti.",
+        ),
+        whole=True,
+    ),
+)
+
+
 # The question the guided check asks for each item. Keyed by rule or heuristic id.
 DEFAULT_QUESTION: Text = ("Do you still need this?", "Ti serve ancora?")
 QUESTIONS: dict[str, Text] = {
@@ -768,20 +916,21 @@ QUESTIONS: dict[str, Text] = {
                           "Usi ancora questa estensione (questa versione)?"),
     "arduino_packages": ("Do you still program this family of boards?",
                          "Programmi ancora questa famiglia di schede?"),
-    "nvidia_ngx": ("Do you use NVIDIA Broadcast or this effect?",
-                   "Usi NVIDIA Broadcast o questo effetto?"),
+    "nvidia_ngx": ("A newer version is installed. Remove this old one?",
+                   "È installata una versione più recente. Rimuovere questa vecchia?"),
+    "claude_code_versions": ("A newer version is installed. Remove this old one?",
+                             "È installata una versione più recente. Rimuovere questa vecchia?"),
     "nvidia_installers": ("Keep this driver installer for a reinstall without downloading?",
                           "Tenere questo installer per reinstallare senza riscaricare?"),
     "archive_twins": ("The extracted folder exists next to it. Keep the archive too?",
                       "La cartella estratta esiste accanto. Tenere anche l'archivio?"),
     "old_installers": ("The program is probably installed already. Keep the installer?",
                        "Il programma è probabilmente già installato. Tenere l'installer?"),
-    "archive_videos": ("Does this need to stay on the system drive?",
-                       "Deve restare sul disco di sistema?"),
-    "archive_vms": ("Does this need to stay on the system drive?",
-                    "Deve restare sul disco di sistema?"),
-    "archive_old": ("Not modified for two years. Does it need to stay on the system drive?",
-                    "Non modificato da due anni. Deve restare sul disco di sistema?"),
+    "archive_videos": ("Does this need to stay on this drive?", "Deve restare su questo disco?"),
+    "archive_vms": ("Do you still use this virtual machine or disk image?",
+                    "Usi ancora questa macchina virtuale o immagine disco?"),
+    "archive_old": ("Not modified for a long time. Does it need to stay on this drive?",
+                    "Non modificato da molto tempo. Deve restare su questo disco?"),
     "idle_projects": ("Untouched for six months and rebuildable. Keep it?",
                       "Non toccata da sei mesi e rigenerabile. Tenerla?"),
     "azure_func_tools": ("Do your Functions projects still target this version?",
@@ -793,6 +942,14 @@ QUESTIONS: dict[str, Text] = {
                 "Le regole della community la indicano come cache. Eliminare la cartella?"),
     "old_versions": ("A newer version is installed. Remove this old one?",
                      "È installata una versione più recente. Rimuovere questa vecchia?"),
+    "other_windows_memory": ("Delete this memory file of the other Windows?",
+                             "Eliminare questo file di memoria dell'altro Windows?"),
+    "other_windows_updates": ("Delete this leftover of the other Windows?",
+                              "Eliminare questo residuo dell'altro Windows?"),
+    "other_windows_programs": ("Delete this program of the other Windows?",
+                               "Eliminare questo programma dell'altro Windows?"),
+    "other_windows_disks": ("Is there nothing left to keep in this virtual disk?",
+                            "In questo disco virtuale non c'è più niente da tenere?"),
     "app_caches": ("Remove this cache? It is rebuilt at the next start.",
                    "Rimuovere questa cache? Si ricrea al prossimo avvio."),
     "leftovers": ("Left by the removed program. Delete it?",
@@ -806,6 +963,9 @@ def question(rec_id: str) -> Text:
     return QUESTIONS.get(rec_id, DEFAULT_QUESTION)
 
 
-def watch_paths() -> list[str]:
-    """Directories the scanner should size while it walks the disk."""
-    return [p for rule in RULES for p in rule.resolve() if os.path.isdir(p)]
+def watch_paths(root: str = "") -> list[str]:
+    """Directories the scanner should size while it walks `root`."""
+    others = offline.environments(root) if root else []
+    found = [p for rule in RULES for p in rule.resolve()]
+    found += [p for env in others for rule in RULES + OFFLINE_RULES for p in rule.resolve(env)]
+    return [p for p in dict.fromkeys(found) if os.path.isdir(p)]

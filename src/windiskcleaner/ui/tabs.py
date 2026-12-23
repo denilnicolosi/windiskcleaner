@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
 )
 
 from windiskcleaner import actions, advisor, journal, rules, system, vhdx
-from windiskcleaner.duplicates import find_duplicates
+from windiskcleaner.duplicates import DupGroup, copies_in, default_excludes, find_duplicates
 from windiskcleaner.log import logger
 from windiskcleaner.rules import RESTORE_POINT, Action, Safety
 from windiskcleaner.scanner import scan
@@ -61,11 +61,21 @@ from windiskcleaner.ui.widgets import (
 
 CHECKED, UNCHECKED = Qt.CheckState.Checked, Qt.CheckState.Unchecked
 MAX_LOG_ROWS = 2000
+MAX_GROUPS = 5000  # groups of duplicates listed
+OWN_FILES = {"archive", "files"}  # categories whose items may also be moved to another drive
 
 
 def one_click(rec) -> bool:
     """Only safe items can be cleaned without the guided check."""
     return rec is not None and rec.action is Action.DELETE and rec.safety is Safety.SAFE
+
+
+def trash_action(menu: QMenu, path: str, slot) -> None:
+    """"Move to the Recycle Bin" in a right-click menu, greyed out for what is never touched."""
+    action = menu.addAction(tr("file.trash"), slot)
+    if actions.is_protected(path):
+        action.setEnabled(False)
+        action.setText(tr("file.protected"))
 
 
 class Overview(QWidget):
@@ -186,10 +196,7 @@ class Overview(QWidget):
             return
         menu = QMenu(self)
         menu.addAction(tr("file.open"), lambda: actions.open_in_explorer(node.path))
-        delete = menu.addAction(tr("file.trash"), lambda: self.delete(node))
-        if actions.is_protected(node.path):
-            delete.setEnabled(False)
-            delete.setText(tr("file.protected"))
+        trash_action(menu, node.path, lambda: self.delete(node))
         menu.addAction(tr("file.rescan"), lambda: self.rescan(node))
         menu.addAction(tr("file.compress"), lambda: self.win.compress_tab.add(node.path))
         menu.addAction(tr("file.exclude"), lambda: self.win.add_exclusion(node.path))
@@ -203,7 +210,7 @@ class Overview(QWidget):
         depth = max(0, 6 - len(self.stack))  # keep the tree as deep as a full scan
 
         def job(_progress, cancelled):
-            return scan(node.path, watch_paths=rules.watch_paths(),
+            return scan(node.path, watch_paths=rules.watch_paths(node.path),
                         watch_names=advisor.REGENERABLE, max_depth=depth, cancelled=cancelled)
 
         def finished(result):
@@ -237,7 +244,7 @@ class Overview(QWidget):
                 self.refresh()
             self.win.show_report(outcome)
 
-        self.win.run(job, finished)
+        self.win.remove(job, finished)
 
 
 class RecPanel(QWidget):
@@ -308,9 +315,10 @@ class RecPanel(QWidget):
             item.setData(0, ROLE, rec)
             if rec.action is Action.DELETE and rec.safety is Safety.SAFE:
                 item.setCheckState(0, UNCHECKED)
-            totals[rec.category] = totals.get(rec.category, 0) + rec.size
+            if rec.paths:  # without paths it is an estimate, already counted elsewhere
+                totals[rec.category] = totals.get(rec.category, 0) + rec.size
         for category, group in groups.items():
-            group.setText(1, fmt_size(totals[category]) if totals[category] else "")
+            group.setText(1, fmt_size(totals[category]) if totals.get(category) else "")
         self.show_detail()
 
     def current(self):
@@ -321,9 +329,12 @@ class RecPanel(QWidget):
         rec = self.current()
         self.why.setText(rec.why if rec else "")
         self.paths.setPlainText("\n".join(rec.paths[:MAX_ROWS]) if rec else "")
+        self.paths.setHidden(bool(rec) and not rec.paths)
         self.review_button.setEnabled(bool(rec and rec.action is Action.REVIEW))
         self.open.setEnabled(bool(rec and rec.paths))
         self.tool.setEnabled(bool(rec and rec.tool))
+        own_tab = bool(rec and rec.tool.startswith("tab:"))
+        self.tool.setText(tr("rec.open_dups") if own_tab else tr("rec.tool"))
         while self.commands.count():
             widget = self.commands.takeAt(0).widget()
             if widget:
@@ -338,8 +349,12 @@ class RecPanel(QWidget):
 
     # ---- commands --------------------------------------------------------------------
     def open_tool(self) -> None:
+        tool = self.current().tool
+        if tool == "tab:dups":  # not a program: another tab of this window
+            self.win.tabs.setCurrentWidget(self.win.dups)
+            return
         try:
-            actions.launch(self.current().tool)
+            actions.launch(tool)
         except OSError as err:
             QMessageBox.warning(self, self.current().title, tr("ui.failed", err=err))
 
@@ -417,12 +432,19 @@ class RecPanel(QWidget):
             return
         if not self.closed_first([rec]):
             return
-        archive = rec.category == "archive"
-        dialog = ReviewDialog(self.win, rec, archive, self.win.archive_destination())
-        if not dialog.items:
-            QMessageBox.information(self, rec.title, tr("rev.empty"))
-            return
-        dialog.exec()
+        result = self.win.result
+
+        def ask(items):
+            if not items:
+                QMessageBox.information(self, rec.title, tr("rev.empty"))
+                return
+            if self.win.offer_admin([item.path for item in items]):
+                return
+            ReviewDialog(self.win, rec, rec.category in OWN_FILES,
+                         self.win.archive_destination(), items).exec()
+
+        # Folders deeper than the scan tree are measured from disk: seconds for an SDK.
+        self.win.run(lambda _p, _c: advisor.review_items(rec, result), ask)
 
     # ---- safe cleanup ----------------------------------------------------------------
     def checked(self) -> list[QTreeWidgetItem]:
@@ -498,7 +520,7 @@ class RecPanel(QWidget):
                 item.setDisabled(True)
             self.win.show_report(total, batch)
 
-        self.win.run(job, finished, self.win.item_progress)
+        self.win.remove(job, finished, self.win.item_progress, batch)
 
 
 class FileTable(QTableWidget):
@@ -539,22 +561,23 @@ class FileTable(QTableWidget):
         row = self.rowAt(pos.y())
         if row < 0:
             return
-        path = self.item(row, 2).text()
+        size, path = self.item(row, 0).text(), self.item(row, 2).text()
         menu = QMenu(self)
         menu.addAction(tr("file.open"), lambda: actions.open_in_explorer(path))
-        menu.addAction(tr("file.trash"), lambda: self.trash(row, path))
+        trash_action(menu, path, lambda: self.trash(path, size))
         menu.exec(self.viewport().mapToGlobal(pos))
 
-    def trash(self, row: int, path: str) -> None:
-        size = self.item(row, 0).text()
+    def trash(self, path: str, size: str) -> None:
         text = tr("file.trash_confirm", path=path, size=size)
         if not confirm(self, tr("rec.confirm_title"), text):
             return
-        outcome = actions.delete([path], [path], source="files")
-        if outcome.deleted:
-            self.files = [f for f in self.files if f.path != path]
-            self.removeRow(row)
-        self.win.show_report(outcome)
+
+        def finished(outcome):
+            if outcome.deleted:
+                self.load([f for f in self.files if f.path != path])
+            self.win.show_report(outcome)
+
+        self.win.remove(lambda _p, _c: actions.delete([path], [path], source="files"), finished)
 
 
 class Duplicates(QWidget):
@@ -568,6 +591,8 @@ class Duplicates(QWidget):
         self.status = QLabel(tr("dup.hint"))
         self.tree = QTreeWidget()
         self.tree.setHeaderLabels([tr("col.path")])
+        self.tree.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.tree.customContextMenuRequested.connect(self.menu)
         top = QHBoxLayout()
         top.addWidget(self.find)
         top.addWidget(self.trash)
@@ -580,12 +605,15 @@ class Duplicates(QWidget):
         if not self.win.result:
             QMessageBox.information(self, tr("tab.dups"), tr("ui.no_scan"))
             return
-        files = self.win.result.big_files
+        result, exclude = self.win.result, self.win.settings["exclude"]
         min_size = self.win.settings["dup_min_mb"] << 20
 
         def job(progress, cancelled):
+            # Two virtual machines share many identical files, and each needs its own.
+            machines = [vm.path for vm in advisor.vm_folders(result)]
             return find_duplicates(
-                files, min_size=min_size, progress=progress, cancelled=cancelled
+                result.big_files, exclude=default_excludes(result.root.path) + exclude + machines,
+                min_size=min_size, progress=progress, cancelled=cancelled,
             )
 
         def on_progress(done, total):
@@ -596,11 +624,12 @@ class Duplicates(QWidget):
 
     def load(self, groups) -> None:
         self.tree.clear()
-        for group in groups[:MAX_ROWS]:
+        for group in groups[:MAX_GROUPS]:
             head = QTreeWidgetItem(self.tree, [tr(
                 "dup.group", n=len(group.paths), size=fmt_size(group.size),
                 wasted=fmt_size(group.wasted),
             )])
+            head.setData(0, ROLE, group.size)
             head.setExpanded(True)
             for path in group.paths:
                 child = QTreeWidgetItem(head, [path])
@@ -609,21 +638,52 @@ class Duplicates(QWidget):
             "dup.summary", groups=len(groups), size=fmt_size(sum(g.wasted for g in groups)),
         ))
 
+    def groups(self) -> list[list[QTreeWidgetItem]]:
+        heads = [self.tree.topLevelItem(g) for g in range(self.tree.topLevelItemCount())]
+        return [[head.child(i) for i in range(head.childCount())] for head in heads]
+
+    def ticked(self) -> list[QTreeWidgetItem]:
+        return [item for group in self.groups() for item in group if item.checkState(0) == CHECKED]
+
+    # ---- right click: every copy in one folder -----------------------------------------
+    def copies(self, folder: str) -> set[str]:
+        return copies_in([DupGroup(0, [i.text(0) for i in g]) for g in self.groups()], folder)
+
+    def menu(self, pos) -> None:
+        item = self.tree.itemAt(pos)
+        if item is None or item.parent() is None:  # a group, not a file
+            return
+        path = folder = item.text(0)
+        menu = QMenu(self)
+        menu.addAction(tr("file.open"), lambda: actions.open_in_explorer(path))
+        menu.addSeparator()
+        while (above := os.path.dirname(folder)) != os.path.dirname(above):  # up to the drive
+            folder = above
+            text = tr("dup.pick", n=len(self.copies(folder)), folder=folder.replace("&", "&&"))
+            menu.addAction(text, lambda f=folder: self.pick(f))
+        menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def pick(self, folder: str) -> None:
+        """Tick every copy in `folder`. The groups it touches keep at least one copy unticked."""
+        chosen = self.copies(folder)
+        for group in self.groups():
+            if any(item.text(0) in chosen for item in group):
+                for item in group:
+                    item.setCheckState(0, CHECKED if item.text(0) in chosen else UNCHECKED)
+        ticked = self.ticked()
+        size = sum(item.parent().data(0, ROLE) for item in ticked)
+        self.status.setText(tr("dup.ticked", n=len(ticked), size=fmt_size(size)))
+
     def trash_checked(self) -> None:
-        chosen = []
-        for g in range(self.tree.topLevelItemCount()):
-            head = self.tree.topLevelItem(g)
-            kids = [head.child(i) for i in range(head.childCount())]
-            ticked = [k for k in kids if k.checkState(0) == CHECKED]
-            if ticked and len(ticked) == len(kids):
-                QMessageBox.warning(self, tr("tab.dups"), tr("dup.keep_one"))
-                return
-            chosen += ticked
+        chosen = self.ticked()
+        if any(all(i.checkState(0) == CHECKED for i in group) for group in self.groups() if group):
+            QMessageBox.warning(self, tr("tab.dups"), tr("dup.keep_one"))
+            return
         if not chosen:
             QMessageBox.information(self, tr("tab.dups"), tr("rec.none_checked"))
             return
         paths = [item.text(0) for item in chosen]
-        size = sum(os.path.getsize(p) for p in paths if os.path.exists(p))
+        size = sum(item.parent().data(0, ROLE) for item in chosen)
         text = tr("dup.confirm", n=len(paths), size=fmt_size(size))
         if not confirm(self, tr("rec.confirm_title"), text, "\n".join(paths)):
             return
@@ -631,9 +691,8 @@ class Duplicates(QWidget):
         batch = journal.new_batch()
 
         def finished(outcome):
-            removed = {e["path"] for e in journal.load() if e.get("batch") == batch}
             for item in chosen:
-                if item.text(0) in removed:  # skipped or cancelled ones stay listed
+                if not os.path.lexists(item.text(0)):  # skipped or cancelled ones stay listed
                     item.parent().removeChild(item)
             self.win.show_report(outcome, batch)
 
@@ -643,7 +702,7 @@ class Duplicates(QWidget):
                 progress=lambda i, n, path: progress((i, n), path),
             )
 
-        self.win.run(job, finished, self.win.item_progress)
+        self.win.remove(job, finished, self.win.item_progress, batch)
 
 
 class SystemTab(QWidget):

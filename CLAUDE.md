@@ -33,6 +33,7 @@ uv run python -m windiskcleaner --report json --root C:\ --out report.json   # h
 | `src/windiskcleaner/vhdx.py` | Docker/WSL virtual disk compaction; the only elevation (UAC). |
 | `src/windiskcleaner/compress.py` | NTFS compression: candidates, estimate, size on disk (read-only; `actions.compress` runs compact.exe). |
 | `src/windiskcleaner/system.py` | Drives, installed programs (read-only). |
+| `src/windiskcleaner/offline.py` | Another Windows on the scanned drive: its folders, and its never-touch list (read-only). |
 | `src/windiskcleaner/games.py` | Steam and Epic games with size and last played (read-only). |
 | `src/windiskcleaner/winapp2.py` | Reads a user-imported winapp2.ini; its folders are only guided-check suggestions. |
 | `src/windiskcleaner/report.py` | JSON / HTML export. |
@@ -50,7 +51,9 @@ More in `docs/ARCHITECTURE.md`. Adding a rule: `docs/RULES.md`. Releasing: `docs
    write every removed item to the journal. Never call `os.remove`/`shutil.rmtree`
    elsewhere in `src/` (exception: `updates.swap`/`cleanup` on WinDiskCleaner's own exe).
 3. **Nothing is removed without a preview and an explicit confirmation in the UI.**
-   Default is the Recycle Bin; `permanent=True` is for the `temp` category only.
+   Default is the Recycle Bin; `permanent=True` is for the `temp` category, and for what
+   does not fit in the bin (`Report.too_big`) after a second, separate confirmation. Jobs
+   that remove files go through `MainWindow.remove`, which asks it: never through `run`.
 4. **Commands run only on the user's click, only from the catalogue.** A `rules.Command`
    is an argument tuple started with `QProcess` (no shell, no string concatenation).
    User-typed values go through `Command.build`, which accepts plain names only.
@@ -63,6 +66,10 @@ More in `docs/ARCHITECTURE.md`. Adding a rule: `docs/RULES.md`. Releasing: `docs
 7. **Use the modification date, not the access date**, for "old" files: Windows refreshes
    access times constantly.
 8. Rules only apply to paths inside the scanned root (keeps tests off the real disk).
+   For another Windows on the scanned drive (`offline.environments`) `GUIDE` rules are
+   dropped: their commands would act on the running Windows. Its junctions point at
+   `C:\Users\...`, the running system: never follow them. Its programs may still be used
+   from the running Windows: `advisor._used_here` leaves those out.
 9. Tests never write to the real `%LOCALAPPDATA%\WinDiskCleaner`: `conftest.py` points
    `WINDISKCLEANER_HOME` at a temporary folder. Keep that fixture autouse.
 10. Do not name a method `finished` (or another Qt signal name) on a `QDialog` subclass:
@@ -71,7 +78,11 @@ More in `docs/ARCHITECTURE.md`. Adding a rule: `docs/RULES.md`. Releasing: `docs
     carriage returns). Do not append raw process output to the widget.
 12. Commands that change Windows itself (`admin=True` and `changes=True`) offer a restore
     point first (`rules.RESTORE_POINT`); keep that checkbox.
-13. Do not make the scan multi-threaded: it was measured 5-8 times slower (numbers in
+13. A virtual machine is one item (`advisor.vm_folders`): never propose a single piece of it
+    (`-s001.vmdk`), here or in the duplicates.
+14. A "read-only" command of someone else's tool may set the tool up at its first run
+    (`dotnet` adds a certificate): check on the documentation, not on the user's machine.
+15. Do not make the scan multi-threaded: it was measured 5-8 times slower (numbers in
     `scanner.py`). Threads do help the duplicate finder, which reads large files.
 
 ## Working on this repo — safety for the agent itself

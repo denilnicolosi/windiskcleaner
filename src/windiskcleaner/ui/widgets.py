@@ -45,10 +45,13 @@ class Worker(QThread):
     def __init__(self, fn):
         super().__init__()
         self.fn = fn
+        self.over = False  # the job is done, only the thread has still to end
 
     def run(self) -> None:
         try:
-            self.done.emit(self.fn(self.progress.emit, self.isInterruptionRequested))
+            result = self.fn(self.progress.emit, self.isInterruptionRequested)
+            self.over = True
+            self.done.emit(result)
         except ScanCancelled:
             self.failed.emit("")
         except Exception as err:  # shown to the user instead of killing the thread silently
@@ -155,6 +158,11 @@ def confirm(parent, title: str, text: str, details: str = "") -> bool:
     if details:
         box.setDetailedText(details)
     return box.exec() == YES
+
+
+def few(lines: list[str]) -> str:
+    """The first lines, for the text of a message box; all of them go in its details."""
+    return "\n".join(lines[:8] + ["…"] * (len(lines) > 8))
 
 
 _SIZE_TOKEN = re.compile(r"^([<>])(\d+(?:[.,]\d+)?)([kmgt]?)b?$", re.IGNORECASE)

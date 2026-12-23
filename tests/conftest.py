@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from windiskcleaner import strings
+from windiskcleaner import actions, strings
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -16,6 +16,12 @@ def english():
 def private_home(tmp_path_factory, monkeypatch):
     """Settings and the deletion log go to a throwaway folder, never the user's."""
     monkeypatch.setenv("WINDISKCLEANER_HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
+def roomy_bin(monkeypatch):
+    """How full this machine's Recycle Bin is must not decide a test (test_bin_room.py)."""
+    monkeypatch.setattr(actions, "bin_room", lambda _path: None, raising=False)
 
 
 @pytest.fixture

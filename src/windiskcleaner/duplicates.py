@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
+from windiskcleaner import offline
 from windiskcleaner.scanner import FileInfo, ScanCancelled, key, under
 
 HEAD = 64 << 10
@@ -29,10 +30,27 @@ class DupGroup:
         return self.size * (len(self.paths) - 1)
 
 
-def default_excludes() -> list[str]:
-    """Windows and program folders: identical DLLs there are normal and must stay."""
+def default_excludes(root: str = "") -> list[str]:
+    """Windows and program folders: identical DLLs there are normal and must stay. With
+    `root`, also the Recycle Bin and the program folders of the drive it is on."""
     names = ("WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "PROGRAMDATA")
-    return [os.environ[n] for n in names if n in os.environ]
+    here = [os.environ[n] for n in names if n in os.environ]
+    drive = offline.drive_root(root) if root else ""
+    if not drive:
+        return here
+    folders = offline.PROGRAM_ROOTS if offline.foreign_root(root) else ()
+    return here + [os.path.join(drive, name) for name in ("$Recycle.Bin", *folders)]
+
+
+def copies_in(groups: Iterable[DupGroup], folder: str) -> set[str]:
+    """The copies inside `folder`, to remove them all at once. Every group keeps one: where
+    all its copies are in there, the first."""
+    k = key(folder)
+    chosen: set[str] = set()
+    for group in groups:
+        inside = [p for p in group.paths if under(key(p), k)]
+        chosen.update(inside if len(inside) < len(group.paths) else inside[1:])
+    return chosen
 
 
 def _digest(path: str, limit: int | None, cancelled) -> bytes | None:
@@ -92,7 +110,7 @@ def find_duplicates(
     by_size: dict[int, list[str]] = defaultdict(list)
     for f in files:
         k = key(f.path)
-        if f.size >= min_size and not any(under(k, root) for root in excluded):
+        if f.size >= min_size and not any(k == e or under(k, e) for e in excluded):
             by_size[f.size].append(f.path)
     groups = [(size, paths) for size, paths in by_size.items() if len(paths) > 1]
 

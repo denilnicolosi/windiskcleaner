@@ -24,10 +24,11 @@ DELETE, MOVE, KEEP = "delete", "move", "keep"
 
 
 class ReviewDialog(QDialog):
-    def __init__(self, win, rec, allow_move: bool, destination: str = ""):
+    def __init__(self, win, rec, allow_move: bool, destination: str = "", items=None):
+        """`items`: advisor.review_items(rec), when already measured off the UI thread."""
         super().__init__(win)
         self.win, self.rec, self.destination = win, rec, destination
-        self.items = advisor.review_items(rec, win.result)
+        self.items = advisor.review_items(rec, win.result) if items is None else items
         self.choices: list[str] = []
         self.setWindowTitle(rec.title)
         self.resize(640, 380)
@@ -176,7 +177,7 @@ class ReviewDialog(QDialog):
                 ))
             return outcome
 
-        started = self.win.run(job, lambda outcome: self.win.show_report(outcome, batch),
-                               self.win.item_progress)
+        started = self.win.remove(job, lambda outcome: self.win.show_report(outcome, batch),
+                                  self.win.item_progress, batch)
         if started:
             self.accept()

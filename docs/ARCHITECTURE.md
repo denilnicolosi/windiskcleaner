@@ -51,6 +51,22 @@ plus heuristics that need the scan: archives extracted beside themselves, old in
 large videos, virtual machines, large files untouched for two years, rebuildable folders
 in idle projects, AppData folders with no matching installed program.
 
+Whose a file is decides how careful the heuristics are (`advisor._whose`). Inside a user
+profile everything above applies. On a drive without the running Windows, folders outside a
+profile count too, except programs, games and system folders; there videos are left alone, and
+old files are proposed only if they are archives or documents.
+
+`advisor.vm_folders` finds whole virtual machines: a folder with one `.vmx` or `.vbox` and
+nothing foreign in it. Its files appear in no other advice and not among the duplicates; the
+Compress tab offers the machines not used for six months.
+
+On a drive with another Windows (`offline.py`) the catalogue also runs with the variables of
+each of its users, and `OFFLINE_RULES` add its programs, memory files and virtual disks.
+`advisor._used_here` leaves out what the running Windows uses there: a program installed or
+started from it, a game, or anything written after the other Windows was last started.
+`advisor._remove_windows` writes the guide to get rid of all of it: words, sizes and a button
+for Disk Management.
+
 A recommendation has a safety level and an action:
 
 | Safety | Action | UI behaviour |
@@ -69,10 +85,18 @@ summary page is confirmed. `advisor.review_items` decides what is asked about.
 
 1. each item must be strictly inside one of `roots` (or be a root that is a file);
 2. `is_protected` must be false (Windows except `Temp`, Program Files, drive roots, the
-   profile folder itself, other users' profiles);
+   profile folder itself, other users' profiles, the folders everything else lives in such as
+   `C:\ProgramData` and `AppData`, boot files, the same places of another Windows);
 3. the exe's own unpacked runtime in `%TEMP%` is skipped;
 4. Recycle Bin by default (`QFile.moveToTrash`), permanent only for temporary files;
-5. failures and files in use are collected in the returned `Report`, never forced.
+5. what is bigger than the room left in the bin (`bin_room`: the limit set in Windows less what
+   the bin holds) is not touched and comes back in `Report.too_big`. `MainWindow.remove` lists
+   it, asks again with No as the default, and only then deletes it permanently;
+6. failures and files in use are collected in the returned `Report`, never forced.
+
+Removal jobs start from `MainWindow.remove`, not `run`, so that step 5 is never skipped.
+`actions.needs_admin` asks Windows for the right to delete an item without touching it: the
+guided check uses it to offer the restart as administrator before the questions.
 
 ## Moving, logging, restoring
 
@@ -116,8 +140,8 @@ settings: 1 MB, two older files kept. See CLAUDE.md for what is recorded.
 
 ## Threads
 
-The UI runs scans, duplicate searches and deletions in a `Worker(QThread)`, which calls a
-plain function with `progress` and `cancelled` callbacks. The core knows nothing about Qt.
+The UI runs scans, duplicate searches, deletions and the list of items for the guided check in
+a `Worker(QThread)`, which calls a plain function with `progress` and `cancelled` callbacks. The core knows nothing about Qt.
 
 ## Packaging
 
@@ -132,6 +156,12 @@ small. A one-file exe unpacks itself into `%TEMP%` at each start; that is why
   "not scanned".
 - "Old" is judged by modification date only.
 - The idle-project and orphan-folder heuristics are approximate and therefore `CAUTION`.
+- A program of another Windows that this PC uses without leaving any of the signs above
+  (it only reads its files, and was started by another user) is still proposed.
+- Windows decompresses a file as soon as a program opens it for writing: a compressed virtual
+  machine should be decompressed from the Compress tab before it is started.
+- The compression estimate compresses samples with zlib in 4 KB blocks. It was within about a
+  point of XPRESS 8K on virtual machines, SDKs and programs.
 - A virtual disk's really used space is not readable from outside, so the gain from
   compaction cannot be predicted.
 - The journal has one line per removed item (a file or a top-level folder), not one per

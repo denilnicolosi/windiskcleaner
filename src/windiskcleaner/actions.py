@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 import sys
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 
 from windiskcleaner import compress as wof
-from windiskcleaner import journal, settings
+from windiskcleaner import journal, offline, settings
 from windiskcleaner.log import logger
 from windiskcleaner.scanner import key, scan, under
 
@@ -29,6 +30,8 @@ class Report:
     moved: int = 0  # bytes now on another drive
     compressed: int = 0  # bytes saved by NTFS compression (files stay in place)
     skipped: list[tuple[str, str]] = field(default_factory=list)  # (path, reason)
+    # (path, bytes) that do not fit in the Recycle Bin: untouched, the user decides again
+    too_big: list[tuple[str, int]] = field(default_factory=list)
 
     def merge(self, other: Report) -> None:
         self.freed += other.freed
@@ -38,12 +41,13 @@ class Report:
         self.moved += other.moved
         self.compressed += other.compressed
         self.skipped += other.skipped
+        self.too_big += other.too_big
 
 
 def _logged(what: str, report: Report) -> Report:
-    logger.info("%s: %d items, %d bytes (bin %d, permanent %d, moved %d), %d skipped", what,
-                report.deleted, report.freed, report.trashed, report.permanent, report.moved,
-                len(report.skipped))
+    logger.info("%s: %d items, %d bytes (bin %d, permanent %d, moved %d), %d skipped, "
+                "%d too big for the bin", what, report.deleted, report.freed, report.trashed,
+                report.permanent, report.moved, len(report.skipped), len(report.too_big))
     for path, why in report.skipped[:MAX_LOGGED_SKIPS]:
         logger.warning("%s skipped: %s (%s)", what, path, why)
     if len(report.skipped) > MAX_LOGGED_SKIPS:  # one line each would flood the 1 MB log
@@ -62,6 +66,21 @@ def excluded_hit(k: str, keys: Iterable[str]) -> bool:
     return any(k == e or under(k, e) or under(e, k) for e in keys)
 
 
+# Folders and files Windows or every program relies on. What is inside them may be removed,
+# they themselves never.
+_CONTAINERS = (
+    r"%SystemDrive%\Users", r"%SystemDrive%\Recovery", r"%SystemDrive%\hiberfil.sys",
+    r"%SystemDrive%\pagefile.sys", r"%SystemDrive%\swapfile.sys",
+    "%PROGRAMDATA%", r"%PROGRAMDATA%\Microsoft", r"%PROGRAMDATA%\Package Cache",
+    r"%USERPROFILE%\AppData", r"%USERPROFILE%\AppData\LocalLow", "%APPDATA%", "%TEMP%",
+    "%LOCALAPPDATA%", r"%LOCALAPPDATA%\Microsoft", r"%LOCALAPPDATA%\Packages",
+    r"%LOCALAPPDATA%\Programs",
+)
+# At the root of every drive, contents included: Windows keeps an index of what is in the
+# first two, a PC may start from the others.
+_DRIVE_FOLDERS = ("$recycle.bin", "system volume information", "boot", "efi", "bootmgr", "bootnxt")
+
+
 def is_protected(path: str, exclude: Iterable[str] | None = None) -> bool:
     """Hard-wired never-touch list plus the user's exclusions. Checked again right before
     every deletion. `exclude` (keys) saves reading the settings once per item."""
@@ -69,8 +88,12 @@ def is_protected(path: str, exclude: Iterable[str] | None = None) -> bool:
     if excluded_hit(k, excluded() if exclude is None else exclude):
         return True
     env = os.environ
-    if os.path.splitdrive(k)[1] in ("", os.sep):
+    tail = os.path.splitdrive(k)[1]
+    if tail in ("", os.sep):
         return True  # a drive root
+    if tail.split(os.sep)[1] in _DRIVE_FOLDERS or any(
+            k == key(os.path.expandvars(c)) for c in _CONTAINERS):
+        return True
     windir = key(env.get("WINDIR", r"C:\Windows"))
     if k == windir or under(k, windir):
         return not under(k, os.path.join(windir, "temp"))
@@ -78,6 +101,8 @@ def is_protected(path: str, exclude: Iterable[str] | None = None) -> bool:
         root = key(env[var]) if var in env else None
         if root and (k == root or under(k, root)):
             return True
+    if offline.is_protected(path):
+        return True
     profile = key(env.get("USERPROFILE", os.path.expanduser("~")))
     if k == profile:
         return True
@@ -103,8 +128,28 @@ def preview(targets: Iterable[str]) -> list[str]:
     return items
 
 
+def needs_admin(path: str) -> bool:
+    """Whether Windows denies this process the right to delete `path`. It only asks: the
+    item is opened and closed, nothing changes."""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    # DELETE access, shared with everyone, existing item; folders too, links not followed.
+    handle = kernel32.CreateFileW(_long(path), 0x10000, 7, None, 3, 0x02200000, None)
+    if handle == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error() == 5  # access denied
+    kernel32.CloseHandle(handle)
+    return False
+
+
 def _why_not_trashed(path: str) -> str:
     """Qt only says it failed: find the likely reason, for the report and the log."""
+    if needs_admin(path):
+        return "access denied: administrator rights needed, or it belongs to Windows itself"
     if len(path) >= 260:
         return "path too long for the Recycle Bin"
     if os.path.isdir(path):
@@ -130,7 +175,8 @@ def _qt_trash(path: str) -> str:
 
 
 def _is_dir(path: str) -> bool:
-    return os.path.isdir(path) and not os.path.islink(path)
+    """A real folder: a junction is removed as the link it is, never entered."""
+    return os.path.isdir(path) and not offline.is_link(path)
 
 
 def _measure(path: str) -> tuple[int, int]:
@@ -142,6 +188,46 @@ def _measure(path: str) -> tuple[int, int]:
         return os.lstat(path).st_size, 1
     except OSError:
         return 0, 0
+
+
+def _force(function, path: str, _err) -> None:
+    """rmtree's error handler: clear the read-only attribute and try once more."""
+    if function in (os.unlink, os.rmdir):
+        try:
+            os.chmod(path, stat.S_IWRITE)
+            function(path)
+        except OSError:
+            pass  # really in use: the caller sees that the item is still there
+
+
+def _remove(path: str) -> None:
+    """Remove a file, a link or a whole folder, read-only items included. What is in use
+    stays: OSError for a single file, a folder that still exists otherwise."""
+    if _is_dir(path):
+        shutil.rmtree(path, **{"onexc" if sys.version_info >= (3, 12) else "onerror": _force})
+        return
+    try:
+        os.remove(path)
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE)
+        os.remove(path)
+
+
+def _discard(path: str) -> None:
+    """`_remove` for callers that then check whether the item is still there."""
+    try:
+        _remove(path)
+    except OSError:
+        pass
+
+
+def _record(path: str, *details) -> None:
+    """Write to the journal. The item is gone already: a log that cannot be written (full
+    disk) must not stop the cleanup half-way."""
+    try:
+        journal.add(path, *details)
+    except OSError as err:
+        logger.error("not written to the log of removed items: %s (%s)", path, err)
 
 
 def delete(
@@ -158,13 +244,16 @@ def delete(
     """Remove `items`, each of which must lie inside one of `roots` (or be a root file).
 
     Not permanent: moved to the Recycle Bin. Items in use are skipped, never forced.
-    Every removed item is written to the journal.
+    What does not fit in the bin stays where it is, in `Report.too_big`: Windows would delete
+    it for good, or throw out older items to make room. Every removed item is written to the
+    journal.
     """
     trash = trash or _qt_trash
     batch = batch or journal.new_batch()
     allowed = [key(r) for r in roots]
     skip = excluded()
     report = Report()
+    room: dict[str, int | None] = {}  # drive -> bytes that still fit in its Recycle Bin
     items = list(items)
     for i, item in enumerate(items):
         if cancelled and cancelled():
@@ -183,14 +272,20 @@ def delete(
             report.skipped.append((item, "WinDiskCleaner's own runtime files"))
             continue
         before, files = _measure(item)
+        drive = offline.drive_root(item)
+        if not permanent:
+            if drive not in room:
+                room[drive] = bin_room(item)
+            left = room[drive]
+            if left is not None and (not left or before > left):
+                report.too_big.append((item, before))
+                continue
         location = ""
         try:
             if not permanent:
                 location = trash(item) or ""
-            elif _is_dir(item):
-                shutil.rmtree(item, ignore_errors=True)
             else:
-                os.remove(item)
+                _remove(item)
         except OSError as err:
             report.skipped.append((item, str(err)))
             continue
@@ -204,8 +299,9 @@ def delete(
             report.permanent += before
         else:
             report.trashed += before
+            room[drive] = None if left is None else left - before
         mode = journal.PERMANENT if permanent else journal.TRASH
-        journal.add(item, before, files, mode, location, source, batch)
+        _record(item, before, files, mode, location, source, batch)
     return _logged(f"delete [{source}]", report)
 
 
@@ -266,32 +362,22 @@ def move(
             else:
                 shutil.copy2(item, far)
         except OSError as err:
-            shutil.rmtree(far, ignore_errors=True) if _is_dir(far) else _unlink(far)
+            _discard(far)
             report.skipped.append((item, str(err)))
             continue
         if _measure(far) != (size, files):
-            shutil.rmtree(far, ignore_errors=True) if _is_dir(far) else _unlink(far)
+            _discard(far)
             report.skipped.append((item, "the copy did not match the original"))
             continue
-        if _is_dir(item):
-            shutil.rmtree(item, ignore_errors=True)
-        else:
-            _unlink(item)
+        _discard(item)
         if os.path.lexists(item):
             report.skipped.append((item, "copied, but the original is in use and was kept"))
             continue
         report.freed += size
         report.moved += size
         report.deleted += 1
-        journal.add(item, size, files, journal.MOVED, target, source, batch)
+        _record(item, size, files, journal.MOVED, target, source, batch)
     return _logged(f"move [{source}] to {dest_root}", report)
-
-
-def _unlink(path: str) -> None:
-    try:
-        os.remove(path)
-    except OSError:
-        pass
 
 
 def _compact(folder: str, switches: list[str],
@@ -313,12 +399,15 @@ def _compact(folder: str, switches: list[str],
 
 def _compress_refusal(path: str, skip: Iterable[str]) -> str:
     k = key(path)
-    if not os.path.isdir(path) or os.path.islink(path):
+    if not _is_dir(path):
         return "not a folder"
     if excluded_hit(k, skip):
         return "excluded in Settings"
-    windir = key(os.environ.get("WINDIR", r"C:\Windows"))
-    if os.path.splitdrive(k)[1] in ("", os.sep) or k == windir or under(k, windir):
+    windirs = [os.environ.get("WINDIR", r"C:\Windows")]
+    if other := offline.windows_root(path):
+        windirs.append(os.path.join(other, "Windows"))
+    if os.path.splitdrive(k)[1] in ("", os.sep) or any(
+            k == key(w) or under(k, key(w)) for w in windirs):
         return "Windows and drive roots are never compressed here"
     return ""
 
@@ -349,8 +438,8 @@ def compress(path: str, algorithm: str = wof.DEFAULT, *, source: str = "",
             "nothing saved: already compressed, not compressible, in use, or administrator "
             "rights are needed")))
     else:
-        journal.add(path, report.compressed, files, journal.COMPRESSED, algorithm, source,
-                    batch or journal.new_batch())
+        _record(path, report.compressed, files, journal.COMPRESSED, algorithm, source,
+                batch or journal.new_batch())
     logger.info("compress %s with %s: %d -> %d bytes on disk", path, algorithm, before, after)
     return _logged(f"compress [{source}]", report)
 
@@ -397,7 +486,7 @@ def _put_back(entry: dict) -> None:
         # The bin keeps a small $I… record beside each $R… item; drop it so no ghost remains.
         folder, name = os.path.split(location)
         if name.upper().startswith("$R"):
-            _unlink(os.path.join(folder, "$I" + name[2:]))
+            _discard(os.path.join(folder, "$I" + name[2:]))
 
 
 def restore_last(
@@ -452,14 +541,11 @@ def purge_batch(
         far = _long(location)
         if not os.path.lexists(far):
             continue  # already gone: the bin was emptied
-        if _is_dir(far):
-            shutil.rmtree(far, ignore_errors=True)
-        else:
-            _unlink(far)
+        _discard(far)
         if os.path.lexists(far):
             report.skipped.append((location, "in use"))
             continue
-        _unlink(os.path.join(folder, "$I" + name[2:]))
+        _discard(os.path.join(folder, "$I" + name[2:]))
         report.freed += entry.get("size", 0)
         report.permanent += entry.get("size", 0)
         report.deleted += 1
@@ -468,8 +554,8 @@ def purge_batch(
     return _logged(f"purge [{batch}]", report)
 
 
-def recycle_bin_size() -> int:
-    """Bytes held by the Recycle Bin on all drives (0 when unknown)."""
+def recycle_bin_size(root: str | None = None) -> int:
+    """Bytes held by the Recycle Bin of the drive `root`, or of all drives (0 when unknown)."""
     if sys.platform != "win32":
         return 0
     import ctypes
@@ -479,17 +565,53 @@ def recycle_bin_size() -> int:
 
     info = Info()
     info.cbSize = ctypes.sizeof(info)
-    if ctypes.windll.shell32.SHQueryRecycleBinW(None, ctypes.byref(info)) != 0:
+    if ctypes.windll.shell32.SHQueryRecycleBinW(root, ctypes.byref(info)) != 0:
         return 0
     return info.size
 
 
+def bin_room(path: str) -> int | None:
+    """Bytes that still fit in the Recycle Bin of the drive of `path`; 0 where there is none
+    (USB sticks, network drives, bin switched off), None when Windows does not say."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    import winreg
+
+    kernel, root = ctypes.windll.kernel32, offline.drive_root(path)
+    if not root or kernel.GetDriveTypeW(root) in (2, 4):  # removable, network
+        return 0
+    volume = ctypes.create_unicode_buffer(60)  # \\?\Volume{GUID}\
+    if not kernel.GetVolumeNameForVolumeMountPointW(root, volume, 60):
+        return None
+    where = (r"Software\Microsoft\Windows\CurrentVersion\Explorer\BitBucket\Volume" "\\"
+             + volume.value[volume.value.find("{"):].rstrip("\\"))
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, where) as k:
+            if winreg.QueryValueEx(k, "NukeOnDelete")[0]:
+                return 0
+            limit = winreg.QueryValueEx(k, "MaxCapacity")[0] << 20
+    except OSError:
+        return None  # nothing was ever deleted on this drive
+    return max(0, limit - recycle_bin_size(root))
+
+
 def empty_recycle_bin() -> bool:
-    """Permanently delete everything in the Recycle Bin. The caller confirms first."""
+    """Permanently delete everything in the Recycle Bin; False if something is still there.
+    The caller confirms first."""
     import ctypes
 
+    before = recycle_bin_size()
+    ole32 = ctypes.windll.ole32
+    ready = ole32.CoInitialize(None) >= 0  # shell functions need it, and this runs in a worker
     no_ui = 0x1 | 0x2 | 0x4  # no confirmation, no progress window, no sound
-    return ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, no_ui) == 0
+    code = ctypes.windll.shell32.SHEmptyRecycleBinW(None, None, no_ui)
+    if ready:
+        ole32.CoUninitialize()
+    left = recycle_bin_size()
+    logger.info("recycle bin emptied: %d bytes, %d left (code %#x)", before - left, left,
+                code & 0xFFFFFFFF)
+    return code == 0 or not left  # an already empty bin answers with an error
 
 
 def open_in_explorer(path: str) -> None:
@@ -547,9 +669,12 @@ def uninstall_game(launcher: str, app_id: str) -> None:
     os.startfile(uri)
 
 
-def relaunch_elevated() -> bool:
-    """Start a second WinDiskCleaner as administrator (UAC prompt). True if it was started."""
+def relaunch_elevated(root: str = "") -> bool:
+    """Start a second WinDiskCleaner as administrator (UAC prompt), which scans `root` at
+    once. True if it was started."""
     import ctypes
 
-    args = "" if getattr(sys, "frozen", False) else "-m windiskcleaner"
-    return ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, args, None, 1) > 32
+    args = [] if getattr(sys, "frozen", False) else ["-m", "windiskcleaner"]
+    args += ["--root", root] if root else []
+    return ctypes.windll.shell32.ShellExecuteW(
+        None, "runas", sys.executable, subprocess.list2cmdline(args), None, 1) > 32

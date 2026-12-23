@@ -15,6 +15,9 @@ Interface in English and Italian (follows the Windows language).
   leftovers, Docker, Android emulators, AI models…) each with its size, a safety level and
   an explanation. Safe items are cleaned with one click; the others get a **guided
   check** that asks about each item and then deletes what you chose.
+- **Any drive** — on a data drive the advice covers virtual machines, old archives and
+  installers, and copies. On a drive with another Windows it covers its caches, programs and
+  memory files, with a guide to remove it for good.
 - **Largest files** and **Old files** — by modification date (Windows refreshes the access
   date too often for it to mean anything).
 - **Programs** — installed software by size, with an Uninstall button.
@@ -24,6 +27,8 @@ Interface in English and Italian (follows the Windows language).
 - **Archive** — big videos, virtual machines, old installers, archives already extracted:
   candidates for another drive. The guided check can move them there (copy, verify,
   then remove the original).
+- **Compress** — shrinks programs, SDKs and idle virtual machines with Windows' own
+  transparent compression. Nothing is deleted, and it can be undone.
 - **Duplicates** — identical files found by content, hashed in parallel.
 - **Deleted files** — a log of everything WinDiskCleaner removed or moved, with Restore.
 - **Settings** — theme, language, thresholds, update check.
@@ -40,7 +45,9 @@ Interface in English and Italian (follows the Windows language).
 | Archive | Guided check with a third choice: move to another drive. |
 
 - Nothing is removed without a preview and an explicit confirmation.
-- Everything removed is logged and, unless it was a temporary file, can be restored from
+- What does not fit in the Recycle Bin is left in place. A second question lists it and says
+  that it cannot be recovered; only a Yes there deletes it.
+- Everything else removed is logged and, unless it was a temporary file, can be restored from
   the **Deleted files** tab. On exit WinDiskCleaner tells you how much is waiting in the
   Recycle Bin: that space is free only once the bin is emptied.
 - Files in use are skipped, never forced.
@@ -48,6 +55,7 @@ Interface in English and Italian (follows the Windows language).
   offers to create a **restore point**. It covers system files and the registry, not your
   own files: for those the safety net is the Recycle Bin.
 - `C:\Windows` (except `Temp`), `Program Files` and other users' profiles are never touched.
+  Nor are the `Windows` folder and the profile folders of another Windows on the drive.
 - Runs without administrator rights. A **Restart as administrator** button is there for
   what needs them: system commands (`powercfg`, `DISM`), reading every folder, protected
   leftovers. Compacting a virtual disk shows one UAC prompt on its own.
@@ -79,7 +87,8 @@ or compare its SHA-256 with the `.sha256` file attached to the release.
 WinDiskCleaner.exe --report json --root C:\ --out report.json
 ```
 
-Scans without opening a window and writes the same data the Report menu exports.
+Scans without opening a window and writes the same data the Report menu exports. With `--root`
+alone, the window opens and scans that folder at once.
 
 ## Run from source
 

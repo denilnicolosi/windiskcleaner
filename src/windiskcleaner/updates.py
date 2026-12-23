@@ -105,7 +105,9 @@ def swap(new_exe: str, current: str | None = None, start: bool = True) -> None:
         os.rename(old, current)  # put the working exe back
         raise
     if start:
-        subprocess.Popen([current])
+        # Without the variable, PyInstaller takes the new exe for a child of this one and
+        # reuses the files this one unpacked.
+        subprocess.Popen([current], env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"})
 
 
 def cleanup(current: str | None = None) -> None:

@@ -97,6 +97,16 @@ def test_terminal_redraws_progress_lines_in_place(app):
     assert terminal.output.toPlainText() == "100%\ndone\n"
 
 
+def test_dotnet_does_only_what_was_clicked(app):
+    """The first run of a .NET SDK, even to list something, adds a certificate and edits PATH."""
+    code = ("import os; print([os.environ.get('DOTNET_' + n) for n in "
+            "('GENERATE_ASPNET_CERTIFICATE', 'ADD_GLOBAL_TOOLS_TO_PATH')])")
+    terminal = Terminal(None, "t", [[sys.executable, "-c", code]])
+    terminal.process.waitForFinished(15000)
+    app.processEvents()
+    assert "['false', 'false']" in terminal.output.toPlainText()
+
+
 def test_terminal_runs_a_queue_and_stops_at_the_first_failure(app):
     def py(code):
         return [sys.executable, "-c", code]

@@ -31,6 +31,21 @@ class Program:
     location: str = ""  # InstallLocation, when the installer recorded it
 
 
+def started_programs() -> list[str]:
+    """Full paths of the programs this user has started in the running Windows, as remembered
+    by its compatibility assistant."""
+    if sys.platform != "win32":
+        return []
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows NT"
+                            r"\CurrentVersion\AppCompatFlags\Compatibility Assistant\Store") as k:
+            return [winreg.EnumValue(k, i)[0] for i in range(winreg.QueryInfoKey(k)[1])]
+    except OSError:
+        return []
+
+
 def is_admin() -> bool:
     if sys.platform != "win32":
         return False
